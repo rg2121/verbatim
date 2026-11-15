@@ -319,3 +319,16 @@ def test_the_lead_returns_only_a_legal_attempt_and_may_always_abstain() -> None:
         Final(1), board=BOARD, attempts=attempts)
     assert "nothing has been written" in lead_action_refused(Final(1), board=BOARD, attempts=[])
     assert lead_action_refused(Abstain("off topic"), board=set(), attempts=[]) is None
+
+
+def test_a_writer_step_needs_an_attempt_left_and_a_skeptic_its_claim() -> None:
+    def refused(action: Next, left=None) -> str | None:
+        return lead_action_refused(action, board=BOARD, attempts=[], attempts_left=left)
+
+    assert "no writer attempts are left" in refused(Next(("writer",)), left=0)
+    assert "only 1 writer attempt left" in refused(Next(("writer", "writer")), left=1)
+    assert refused(Next(("writer",)), left=1) is None and refused(Next(("writer",))) is None
+    assert "CLAIM" in refused(Next(("skeptic",)))
+    assert refused(Next(("skeptic",), claim="it is fast")) is None
+    assert refused(Next(("skeptic",), brief="it is fast")) is None  # a brief serves as its claim
+    assert "BRIEF" in refused(Next(("researcher",), claim="it is fast"))

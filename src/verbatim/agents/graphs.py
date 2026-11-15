@@ -1,25 +1,33 @@
 """The answer graph: v2's `ask`, in LangGraph.
 
-    opening -> lead -> the steps the Lead queues (writer, verifier) -> ... -> finalize
+    opening -> lead -> the steps the Lead queues (researcher, skeptic, writer, verifier) -> ... -> finalize
 
 - opening (code): v1's plain-ask search, through the scope, and v1's subject
   check, which the Lead reads as a fact.
 - lead (agent): queues steps, inspects passages, returns an attempt or abstains.
   It is consulted again when its queue ends or a step reports a problem.
-- writer (agent): drafts with v1's prompt, or repairs. Code checks every draft, and
-  the verifier follows a draft the check flags, where v1 would have repaired.
+- researcher, skeptic (agents): search for what the Lead's BRIEF or CLAIM asks,
+  adding what they find to the board.
+- writer (agent): drafts with v1's prompt, or repairs. By default it is given the
+  opening search's passages, then what research found (writer_default). Code
+  checks every draft, and the verifier follows a draft the check flags, where
+  v1 would have repaired, while attempts are left.
 - verifier (agent): decides the check's findings, and may send the draft back.
+  Its decisions lower the attempt's counts to what is shown.
 - finalize (code): the terminal state, and what is shown: the attempt the Lead
   returned, or by I10's rank when the run ended incomplete, decisions applied.
 
 Every model call goes through Metered, which checks the run's limits before it,
-the second call of a retry included, and records it in the ledger after (I5).
+the second call of a retry included, and records it in the ledger after (I5);
+each of the Lead's decisions is a ledger step too, costing nothing, so its turns
+are counted whoever decides them.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections import Counter
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, TypedDict
 
 from langgraph.config import get_stream_writer
@@ -32,6 +40,7 @@ from verbatim.agents import toolbox
 from verbatim.agents.attempts import (
     REPAIR_MODE,
     WRITE_MODE,
+    as_decided,
     assemble,
     check,
     decide,
@@ -89,14 +98,19 @@ from verbatim.reflection import passage_texts
 STEPS = LEAD_STEPS  # researcher, skeptic, writer, verifier
 MAX_LEAD_TURNS = 12  # a step cap: past it the run ends budget_exhausted
 RECURSION_LIMIT = 200  # LangGraph's own, set past anything MAX_LEAD_TURNS allows
+WRITER_PASSAGES = 12  # v1's team writes its answer from at most 12 passages (team.write_final)
+BOARD_OTHERS = 12  # passages the Lead reads beyond the writer's and those cited: about 120 tokens each
+DECISION = "decision"  # the kind of ledger step a Lead's decision is
+KNOWN_PAPERS = 10  # papers named in what a researcher is told is on the board
 
 
 @dataclass
 class Deps:
     """A run's context, never checkpointed: whoever resumes a run supplies it.
     `model` serves every role (RoleCompletion): complete and revise write,
-    judge describes, for_role names the Lead's and the Verifier's clients.
-    `search` is the opening search's options, as v1's CLI sets them."""
+    judge describes, for_role names the other roles' clients. `search` is the
+    opening search's options, as v1's CLI sets them. `sink` is the run's log of
+    ledger steps, which graphs.run gives each run."""
 
     scope: ScopedCorpus
     embedder: Any
@@ -106,6 +120,7 @@ class Deps:
     budget: Budget = field(default_factory=Budget)
     deadline: Deadline = field(default_factory=Deadline)
     policy: LeadPolicy = field(default_factory=AgentPolicy)
+    sink: list[Step] | None = None
 
 
 class AskState(TypedDict, total=False):
@@ -119,7 +134,8 @@ class AskState(TypedDict, total=False):
     ledger: Annotated[list[Step], ledger_append]
     notes: Annotated[list[Note], keyed_append]
     queue: list[str]  # the steps the Lead queued and not yet taken
-    brief: str  # what the Lead's queued research steps must find
+    brief: str  # what the Lead's queued researcher must find
+    claim: str  # what the Lead's queued skeptic must test
     passages: list[str]  # the Lead's PASSAGES for the next writer step
     repair: WriterBrief | None  # a repair the Verifier asked for, for the next writer step
     inspected: list[str]
@@ -132,7 +148,13 @@ class AskState(TypedDict, total=False):
 
 def _meter(deps: Deps, client: Any, ledger: Sequence[Step], name: str) -> Metered:
     """A metered client for one sequential step: it may spend what the run has left."""
-    return Metered(client, shares(deps.budget, ledger, 1)[0], deps.deadline, name, position())
+    return Metered(client, shares(deps.budget, ledger, 1)[0], deps.deadline, name, position(),
+                   sink=deps.sink)
+
+
+def _log(deps: Deps, *steps: Step) -> None:
+    if deps.sink is not None:
+        deps.sink.extend(steps)
 
 
 def passages_for(scope: ScopedCorpus, ids: Sequence[str]) -> list[ChunkMatch]:
@@ -144,12 +166,51 @@ def passages_for(scope: ScopedCorpus, ids: Sequence[str]) -> list[ChunkMatch]:
     return [ChunkMatch(chunk=found[chunk_id], score=0.0, snippet="") for chunk_id in ids]
 
 
+def board_order(board: Sequence[Evidence]) -> list[str]:
+    """The board's passages in the order found: the opening search's in rank
+    order, then each research step's, best first, ties by id."""
+    def found(evidence: Evidence) -> tuple[int, int, str]:
+        first = min(((way.round, way.rank) for way in evidence.found), default=(0, 0))
+        return (*first, evidence.chunk_id)
+
+    return [evidence.chunk_id for evidence in sorted(board, key=found)]
+
+
+def writer_default(opening: Sequence[str], board: Sequence[Evidence]) -> tuple[str, ...]:
+    """The writer's passages when the Lead names none: v1's, the opening search's
+    in rank order, then what research found, in the order found, up to
+    WRITER_PASSAGES in all. With no research it is v1's input exactly."""
+    held = set(opening)
+    found = [chunk_id for chunk_id in board_order(board) if chunk_id not in held]
+    return (*opening, *found[:max(WRITER_PASSAGES - len(opening), 0)])
+
+
+def board_shown(board: Sequence[Evidence], default: Sequence[str], cited: Collection[str]) -> list[str]:
+    """The passages the Lead reads, in the order found: the writer's default
+    passages (which come first), every passage an attempt cites, and BOARD_OTHERS
+    more, taking each search's best in turn: every search's first find not yet
+    shown, then every second. A board of research finds would otherwise run past
+    the model's context."""
+    chosen = {*default, *cited}
+    rest = sorted((evidence for evidence in board if evidence.chunk_id not in chosen),
+                  key=lambda evidence: (min((way.rank for way in evidence.found), default=0),
+                                        min((way.round for way in evidence.found), default=0),
+                                        evidence.chunk_id))
+    chosen.update(evidence.chunk_id for evidence in rest[:BOARD_OTHERS])
+    return [chunk_id for chunk_id in board_order(board) if chunk_id in chosen]
+
+
 def _finish(status: str, update: dict[str, Any], reason: str = "") -> Command:
     return Command(goto="finalize", update={**update, "status": status, "reason": reason})
 
 
 def _next(queue: Sequence[str]) -> str:
     return queue[0] if queue else "lead"
+
+
+def _attempts_left(deps: Deps, drafts: Sequence[Draft]) -> int | None:
+    limit = deps.budget.max_attempts
+    return None if limit is None else max(limit - len(drafts), 0)
 
 
 # -- nodes ------------------------------------------------------------------------------
@@ -181,31 +242,39 @@ def opening(state: AskState, runtime: Runtime[Deps]) -> Command:
 def lead(state: AskState, runtime: Runtime[Deps]) -> Command:
     deps = runtime.context
     ledger = state.get("ledger", [])
-    turns = {step.key[:-1] for step in ledger if step.name == "lead"}
-    if len(turns) >= MAX_LEAD_TURNS:
+    turns = sum(step.kind == DECISION for step in ledger)
+    if turns >= MAX_LEAD_TURNS:
         return _finish(BUDGET_EXHAUSTED, {}, f"the Lead took its {MAX_LEAD_TURNS} turns")
     drafts = state.get("drafts", [])
     board = state.get("board", [])
+    left = _attempts_left(deps, drafts)
+    default = writer_default(state.get("opening", []), board)
+    citations = state.get("citations", [])
+    listed = board_shown(board, default, {record.chunk_id for record in citations})
     meter = _meter(deps, deps.model.for_role("lead"), ledger, "lead")
     view = lead_view(
         state["question"], subject=state.get("subject"), closeness=state.get("closeness"),
-        board=_board_rows(deps.scope, board), drafts=drafts, records=state.get("citations", []),
+        board=_board_rows(deps.scope, board, listed), drafts=drafts, records=citations,
         inspected=toolbox.inspect(deps.scope, state.get("inspected", [])),
-        notes=state.get("notes", []), limits=_limits(meter, deps.deadline), steps=STEPS)
+        notes=state.get("notes", []), limits=_limits(meter, deps.deadline, left), steps=STEPS,
+        writer_default=len(default), hidden=len(board) - len(listed),
+        answers={draft.number: _shown(deps.scope, draft, citations).text for draft in drafts})
     ids = {evidence.chunk_id for evidence in board}
     attempts = [draft.attempt for draft in drafts]
     try:
         action = deps.policy.decide(view, lambda action: lead_action_refused(
-            action, board=ids, attempts=attempts, steps=STEPS), meter.complete_text)
+            action, board=ids, attempts=attempts, steps=STEPS, attempts_left=left), meter.complete_text)
     except OutOfBudget as stop:
         return _finish(BUDGET_EXHAUSTED, {"ledger": meter.steps}, str(stop))
-    update: dict[str, Any] = {"ledger": meter.steps}
+    decided = Step(key=(*meter.at, len(meter.steps)), kind=DECISION, name="lead")
+    _log(deps, decided)
+    update: dict[str, Any] = {"ledger": [*meter.steps, decided]}
     get_stream_writer()({"event": "decided", "action": type(action).__name__ if action else None})
     if action is None:
         return _finish(PROTOCOL_FAILURE, update, "the Lead's replies could not be used, twice")
     if isinstance(action, Next):
         return Command(goto=action.steps[0], update={
-            **update, "queue": list(action.steps), "brief": action.brief,
+            **update, "queue": list(action.steps), "brief": action.brief, "claim": action.claim,
             "passages": list(action.passages)})
     if isinstance(action, Inspect):
         return Command(goto="lead", update={**update, "inspected": list(action.ids)})
@@ -219,10 +288,15 @@ def writer(state: AskState, runtime: Runtime[Deps]) -> Command:
     deps = runtime.context
     queue = list(state.get("queue", []))[1:]
     drafts = state.get("drafts", [])
-    if deps.budget.max_attempts is not None and len(drafts) >= deps.budget.max_attempts:
+    limit = deps.budget.max_attempts
+    if limit is not None and len(drafts) >= limit:
         return _finish(BUDGET_EXHAUSTED, {}, f"{len(drafts)} attempts reached the limit")
     brief = state.get("repair") or WriterBrief(
-        task=state["question"], passage_ids=tuple(state.get("passages") or state.get("opening", [])))
+        task=state["question"], passage_ids=tuple(
+            state.get("passages") or writer_default(state.get("opening", []), state.get("board", []))))
+    if not brief.passage_ids:  # v1 makes no model call with no passages to answer from
+        note = Note(at=(*position(), 0), agent="writer", text="it was given no passages to write from")
+        return Command(goto="lead", update={"queue": [], "passages": [], "notes": [note]})
     matches = passages_for(deps.scope, brief.passage_ids)
     meter = _meter(deps, deps.model, state.get("ledger", []), "writer")
     repaired = next((draft for draft in drafts if draft.number == brief.draft), None)
@@ -240,7 +314,8 @@ def writer(state: AskState, runtime: Runtime[Deps]) -> Command:
     checked = check(number, brief, payload, matches, papers)
     update.update(drafts=[checked.draft], citations=list(checked.records))
     get_stream_writer()({"event": "drafted", "attempt": number})
-    if brief.mode == WRITE_MODE and needs_verifier(checked.draft) and queue[:1] != ["verifier"]:
+    can_repair = limit is None or number < limit  # a send-back needs an attempt left
+    if brief.mode == WRITE_MODE and needs_verifier(checked.draft) and can_repair and queue[:1] != ["verifier"]:
         queue = ["verifier", *queue]
         update["queue"] = queue
     return Command(goto=_next(queue), update=update)
@@ -252,9 +327,11 @@ def verifier(state: AskState, runtime: Runtime[Deps]) -> Command:
     latest = max(state["drafts"], key=lambda draft: draft.number)
     records = [record for record in state.get("citations", []) if record.attempt == latest.number]
     matches = passages_for(deps.scope, latest.brief.passage_ids)
+    texts = passage_texts(matches)
+    can_repair = _attempts_left(deps, state["drafts"]) != 0
     meter = _meter(deps, deps.model.for_role("verifier"), state.get("ledger", []), "verifier")
     try:
-        verification, _ = verify(meter.complete_text, latest, records, passage_texts(matches))
+        verification, _ = verify(meter.complete_text, latest, records, texts, can_repair=can_repair)
     except OutOfBudget as stop:
         return _finish(BUDGET_EXHAUSTED, {"ledger": meter.steps}, str(stop))
     update: dict[str, Any] = {"ledger": meter.steps, "queue": queue}
@@ -262,33 +339,37 @@ def verifier(state: AskState, runtime: Runtime[Deps]) -> Command:
         note = Note(at=(*meter.at, 0), agent="verifier", text="its replies could not be used, twice")
         return Command(goto="lead", update={**update, "queue": [], "notes": [note]})
     decided = decide(records, verification)
-    update["citations"] = list(decided)
+    papers = deps.scope.papers_by_id(sorted({match.chunk.arxiv_id for match in matches}))
+    update.update(citations=list(decided), drafts=[as_decided(latest, decided, matches, papers)])
     if verification.research:  # a problem: the Lead hears of it once any repair is written
         update["notes"] = [Note(at=(*meter.at, 0), agent="verifier",
                                 text=f"on attempt {latest.number}, asks for research: {verification.research}")]
         queue = []
     if verification.repair:
         update["repair"] = WriterBrief(task=latest.brief.task, passage_ids=latest.brief.passage_ids,
-                                       mode=REPAIR_MODE, repair_facts=repair_facts(latest, decided),
-                                       draft=latest.number)
+                                       mode=REPAIR_MODE, draft=latest.number,
+                                       repair_facts=repair_facts(latest, decided, verification.decisions))
         queue = ["writer", *queue]
     update["queue"] = queue
     return Command(goto=_next(queue), update=update)
 
 
 def researching(spec: AgentSpec) -> Any:
-    """The node that runs one ReAct agent's subgraph on its own state, with the
-    Lead's brief: what it finds goes on the board and its last word to the Lead
-    as a note. An agent that met its limits says so in that note: whether the
-    run can go on is the next metered call's to say. One whose replies could not
-    be used hands the run back to the Lead."""
+    """The node that runs one ReAct agent's subgraph on its own state, with its
+    task from the Lead (spec.brief_from) and a summary of what the board holds:
+    what it finds goes on the board, and its last word to the Lead as a note. An
+    agent that met its limits says so in that note: whether the run can go on is
+    the next metered call's to say. One whose replies could not be used hands the
+    run back to the Lead."""
     agent = build_agent(spec)
 
     def node(state: AskState, runtime: Runtime[Deps]) -> Command:
         deps = runtime.context
         queue = list(state.get("queue", []))[1:]
         at = list(position())
-        out = agent.invoke({"question": state["question"], "brief": state.get("brief", ""), "at": at,
+        task = state.get(spec.brief_from) or state.get("brief", "")  # type: ignore[misc]
+        out = agent.invoke({"question": state["question"], "brief": task,
+                            "known": _known(state.get("board", [])), "at": at,
                             "allowance": shares(deps.budget, state.get("ledger", []), 1)[0],
                             "turns": [], "board": [], "ledger": []})
         update: dict[str, Any] = {"board": out.get("board", []), "ledger": out.get("ledger", []),
@@ -318,26 +399,46 @@ def finalize(state: AskState, runtime: Runtime[Deps]) -> dict[str, Any]:
     update: dict[str, Any] = {"returned": returned, "result": None, "shown": None}
     if returned is not None:
         draft = drafts[returned]
-        records = [record for record in state.get("citations", []) if record.attempt == returned]
-        matches = passages_for(deps.scope, draft.brief.passage_ids)
-        papers = deps.scope.papers_by_id(sorted({match.chunk.arxiv_id for match in matches}))
-        answer = assemble(draft, records, matches, papers)
-        update.update(result=answer, shown=tally(answer, passage_texts(matches)))
+        answer = _shown(deps.scope, draft, state.get("citations", []))
+        update.update(result=answer, shown=tally(answer, passage_texts(
+            passages_for(deps.scope, draft.brief.passage_ids))))
     get_stream_writer()({"event": "finished", "status": status, "attempt": returned})
     return update
 
 
-def _board_rows(scope: ScopedCorpus, board: Sequence[Evidence]) -> list[dict[str, Any]]:
+def _shown(scope: ScopedCorpus, draft: Draft, citations: Sequence[CitationRecord]) -> Answer:
+    """An attempt as it would be shown: unreworded, less what the Verifier's
+    decisions on it remove (attempts.assemble)."""
+    records = [record for record in citations if record.attempt == draft.number]
+    matches = passages_for(scope, draft.brief.passage_ids)
+    papers = scope.papers_by_id(sorted({match.chunk.arxiv_id for match in matches}))
+    return assemble(draft, records, matches, papers)
+
+
+def _board_rows(scope: ScopedCorpus, board: Sequence[Evidence], listed: Sequence[str]) -> list[dict[str, Any]]:
+    """The passages `listed` as rows the Lead reads, in that order, each with how
+    it was found."""
     found = {evidence.chunk_id: evidence for evidence in board}
-    rows = tools.passage_rows(scope, scope.chunks_by_id(list(found)))  # type: ignore[arg-type]
-    for row in rows:
-        ways = sorted(found[row["chunk_id"]].found)
-        row["found"] = ", ".join(f"{way.agent} (rank {way.rank})" for way in ways)
-        row["first"] = min((way.round, way.rank) for way in ways)
-    return sorted(rows, key=lambda row: (row["first"], row["chunk_id"]))  # as found, best first
+    rows = {row["chunk_id"]: row
+            for row in tools.passage_rows(scope, scope.chunks_by_id(list(listed)))}  # type: ignore[arg-type]
+    for chunk_id, row in rows.items():
+        row["found"] = ", ".join(f"{way.agent} (rank {way.rank})" for way in sorted(found[chunk_id].found))
+    return [rows[chunk_id] for chunk_id in listed if chunk_id in rows]
 
 
-def _limits(meter: Metered, deadline: Deadline) -> str:
+def _known(board: Sequence[Evidence]) -> str:
+    """What a researcher is told the board holds as it starts: how many passages,
+    from which papers, most first."""
+    papers = Counter(evidence.arxiv_id for evidence in board)
+    if not papers:
+        return "nothing yet"
+    named = sorted(papers.items(), key=lambda item: (-item[1], item[0]))[:KNOWN_PAPERS]
+    more = f", and {len(papers) - KNOWN_PAPERS} more" if len(papers) > KNOWN_PAPERS else ""
+    return (f"{len(board)} passage{'s' * (len(board) != 1)} from {len(papers)} "
+            f"paper{'s' * (len(papers) != 1)}: " + ", ".join(f"{paper} ({count})" for paper, count in named) + more)
+
+
+def _limits(meter: Metered, deadline: Deadline, attempts: int | None) -> str:
     allowance = meter.allowance
     left = []
     if allowance.calls is not None:
@@ -346,6 +447,8 @@ def _limits(meter: Metered, deadline: Deadline) -> str:
         left.append(f"{allowance.tokens:,} tokens")
     if deadline.at is not None:
         left.append(f"{max(deadline.at - deadline.clock(), 0):.0f} seconds")
+    if attempts is not None:
+        left.append(f"{attempts} writer attempt{'s' * (attempts != 1)}")
     return ", ".join(left) + " left" if left else "none"
 
 
@@ -383,16 +486,24 @@ class Outcome:
 
 def run(question: str, deps: Deps, *, saver: Any = None, thread_id: str = "ask") -> Outcome:
     """Ask a question through the answer graph. A run with a checkpointer takes a
-    thread of its own; any failure of the machinery ends it in `error`."""
+    thread of its own. Its time limit is the budget's max_seconds, unless the
+    caller set a deadline. Any failure of the machinery ends it in `error`, with
+    every step it took in its ledger, the failed node's included (I5)."""
     config: dict[str, Any] = {"configurable": {"thread_id": thread_id},
                               "recursion_limit": RECURSION_LIMIT}
     options: dict[str, Any] = {}
     if saver is not None:  # LangGraph 1.2.11 fails on `durability` without a checkpointer
         refuse_used_thread(saver, config)
         options["durability"] = "sync"
+    if deps.deadline.at is None and deps.budget.max_seconds is not None:
+        deps = replace(deps, deadline=Deadline.for_budget(deps.budget, clock=deps.deadline.clock))
+    sink: list[Step] = []
+    deps = replace(deps, sink=sink)
     try:
         state = build_ask(saver).invoke({"question": question}, config, context=deps, **options)
     except Exception as error:  # noqa: BLE001 - every failure ends in a terminal state
-        return Outcome(ERROR, None, None, f"{type(error).__name__}: {error}", None, (), {})
+        steps = {step.key: step for step in sink}  # a new thread: this process took every step
+        return Outcome(ERROR, None, None, f"{type(error).__name__}: {error}", None,
+                       tuple(steps[key] for key in sorted(steps)), {})
     return Outcome(state["status"], state.get("result"), state.get("returned"),
                    state.get("reason", ""), state.get("shown"), tuple(state.get("ledger", ())), state)

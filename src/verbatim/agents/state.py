@@ -137,13 +137,14 @@ class Attempt(Record):
 
 @dataclass(frozen=True)
 class Next(Record):
-    """Take these steps in order. `brief` says what a research step must find;
-    `passages` are a writer step's passages, v1's (the opening search's, in rank
-    order) when empty."""
+    """Take these steps in order. `brief` says what a researcher must find, and
+    `claim` what a skeptic must test; `passages` are a writer step's passages,
+    the board's first when empty (graphs.writer_default)."""
 
     steps: tuple[str, ...]
     brief: str = ""
     passages: tuple[str, ...] = ()
+    claim: str = ""
 
 
 @dataclass(frozen=True)
@@ -186,7 +187,9 @@ class WriterBrief(Record):
 @dataclass(frozen=True)
 class Draft(Record):
     """One attempt as the Writer wrote it (`payload`) and as the check found it:
-    the checked answer, its tally, and v1's repair findings, in v1's order."""
+    the checked answer, v1's repair findings in v1's order, the markers its text
+    uses with no CITE line (`dangling`, as v1 finds them), and its tally, which
+    the Verifier's decisions lower to what is shown (attempts.as_decided)."""
 
     number: int
     brief: WriterBrief
@@ -196,6 +199,7 @@ class Draft(Record):
     tally: Tally = Tally()
     findings: tuple[str, ...] = ()
     revises: int | None = None
+    dangling: tuple[str, ...] = ()
 
     @property
     def key(self) -> int:

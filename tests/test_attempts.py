@@ -420,3 +420,141 @@ def test_a_citation_dropped_on_a_send_back_is_removed_by_a_fixed_line(passages) 
     assert every[0] not in dropped  # [2]'s own finding is not sent ...
     assert dropped[-1] == attempts.DROPPED.format(marker=2)  # ... its removal is
     assert every[1:] == dropped[:-1]  # and the uncited claim still goes back
+
+
+# -- the review of M2d and M2e ------------------------------------------------------------
+
+
+def test_decisions_listed_below_an_actions_header_are_read() -> None:
+    reply = "ACTIONS:\n[2] drop\n- [3] keep, since it is fine\n\nNEXT: done\n[4] repair"
+    assert [(d.marker, d.decision) for d in parse_verification(reply).decisions] == [(2, DROP), (3, KEEP)]
+    with pytest.raises(ProtocolError, match="one decision"):
+        parse_verification("ACTIONS:\n[2] fine\nNEXT: done")
+
+
+@pytest.mark.parametrize("line", ["NEXT: no repair needed", "NEXT: none", "NEXT: not needed",
+                                  "NEXT: nothing to repair"])
+def test_a_next_line_that_says_no_is_done(line: str) -> None:
+    assert parse_verification(line).repair is False
+
+
+def test_passages_in_another_order_than_the_briefs_are_refused(passages) -> None:
+    corpus, matches, papers = passages
+    first, second = ids(matches)
+    reply = payload(f"{GOOD} [1].", (1, first, GOOD))
+    reordered = WriterBrief(task=QUESTION, passage_ids=(second, first))
+    with pytest.raises(ValueError, match="in its order"):
+        write(Recording(reply), reordered, matches)
+
+
+def test_a_later_verification_keeps_the_earlier_decisions(passages) -> None:
+    corpus, matches, papers = passages
+    first, second = ids(matches)
+    written = payload(f"{GOOD} [1]. Dropout was applied [2].", (1, first, GOOD),
+                      (2, second, "Dropout of 0.2 was applied"))
+    records = check(1, brief(matches), written, matches, papers).records
+    once = decide(records, Verification((CitationDecision(2, DROP),)))
+    again = decide(once, Verification((CitationDecision(1, KEEP),)))
+    assert [r.decision for r in again] == [KEEP, DROP]
+
+
+def test_a_marker_dropped_with_two_cite_lines_is_removed_by_one_line(passages) -> None:
+    corpus, matches, papers = passages
+    first, second = ids(matches)
+    written = payload(f"Dropout was applied to every sub-layer [1]. {GOOD} [1].",
+                      (1, second, "Dropout of 0.2 was applied"), (1, first, GOOD))
+    checked = check(1, brief(matches), written, matches, papers)
+    facts = repair_facts(checked.draft, decide(checked.records, Verification(
+        (CitationDecision(1, DROP),), repair=True)))
+    assert facts.count(attempts.DROPPED.format(marker=1)) == 1
+
+
+def test_the_verifier_is_never_told_a_quote_is_word_for_word_in_its_own_passage(passages) -> None:
+    corpus, matches, papers = passages
+    first, second = ids(matches)
+    sentence = "Dropout of 0.1 was applied to the output of each sub-layer"
+    # Its paper unknown, the citation fails though its words are in its passage.
+    one_paper = {key: value for key, value in papers.items() if key == "2608.11111v1"}
+    checked = check(1, brief(matches), payload(f"{sentence} [1].", (1, second, sentence)), matches, one_paper)
+    assert [r.check for r in checked.records] == [FAILED]
+    view = attempts.verifier_view(checked.draft, checked.records, passage_texts(matches))
+    assert "word for word in passage" not in view
+
+
+def test_a_citation_sent_back_for_repair_is_not_shown(passages) -> None:
+    corpus, matches, papers = passages
+    first, second = ids(matches)
+    written = payload(f"{GOOD} [1]. Dropout of 0.1 was applied [2].", (1, first, GOOD),
+                      (2, second, "Dropout of 0.1 was applied"))
+    checked = check(1, brief(matches), written, matches, papers)
+    decided = decide(checked.records, Verification((CitationDecision(2, REPAIR),), repair=True))
+    shown = attempts.assemble(checked.draft, decided, matches, papers)
+    assert len(shown.citations) == 1 and "[unverified]" in shown.text
+    # And the attempt is counted as shown: v1's refusal then protects only passage 1.
+    counted = attempts.as_decided(checked.draft, decided, matches, papers).tally
+    assert (counted.verified, counted.passages) == (1, (first,))
+    assert checked.draft.tally.passages == tuple(sorted((first, second)))
+
+
+def test_a_marker_with_no_cite_line_is_decided_as_a_failed_citation(passages) -> None:
+    corpus, matches, papers = passages
+    first, _ = ids(matches)
+    checked = check(1, brief(matches), payload(f"{GOOD} [1]. Training took days [2].", (1, first, GOOD)),
+                    matches, papers)
+    model = Recording("ACTION: [2] keep\nNEXT: done", "ACTION: [2] drop\nNEXT: done")
+    decision, replies = verify(model.complete_text, checked.draft, checked.records, passage_texts(matches))
+    assert decision == Verification((CitationDecision(2, DROP),)) and len(replies) == 2
+    assert "never shown as verified" in model.calls[1][2]
+
+
+def test_an_actions_list_ends_at_a_blank_line_or_at_prose() -> None:
+    blank = "ACTIONS:\n[2] drop\n\n[3] keep\nNEXT: done"
+    prose = "ACTIONS:\n[2] drop\nThe rest look fine.\n[3] keep\nNEXT: done"
+    for reply in (blank, prose):
+        assert [(d.marker, d.decision) for d in parse_verification(reply).decisions] == [(2, DROP)]
+
+
+def test_a_decision_on_a_marker_with_no_cite_line_decides_what_goes_back(passages) -> None:
+    # Review of the fix round: it was accepted, and its fact went back whatever was decided.
+    corpus, matches, papers = passages
+    first, _ = ids(matches)
+    checked = check(1, brief(matches), payload(f"{GOOD} [1]. Training took days [2]. {CLAIM}",
+                                               (1, first, GOOD)), matches, papers)
+    missing = "The answer uses [2], but there is no CITE [2] line."
+    assert checked.draft.dangling == ("2",) and missing in checked.draft.findings
+
+    def facts(decision: str) -> tuple[str, ...]:
+        decided = (CitationDecision(2, decision),)
+        return repair_facts(checked.draft, decide(checked.records, Verification(decided, repair=True)),
+                            decided)
+
+    assert missing in facts(REPAIR)
+    assert missing not in facts(KEEP_UNVERIFIED) and missing not in facts(DROP)
+    assert attempts.DROPPED_MARKER.format(marker=2) in facts(DROP)
+    assert attempts.DROPPED_MARKER.format(marker=2) not in facts(KEEP_UNVERIFIED)
+    assert any(CLAIM in fact for fact in facts(DROP))  # the uncited claim still goes back
+
+
+def test_with_no_attempt_left_a_repair_decision_is_refused_whatever_next_says(passages) -> None:
+    corpus, matches, papers = passages
+    first, second = ids(matches)
+    written = payload(f"{GOOD} [1]. Dropout was applied [2].", (1, first, GOOD),
+                      (2, second, "Dropout of 0.2 was applied"))
+    checked = check(1, brief(matches), written, matches, papers)
+    model = Recording("ACTION: [2] repair\nNEXT: done", "ACTION: [2] drop\nNEXT: done")
+    decision, _ = verify(model.complete_text, checked.draft, checked.records, passage_texts(matches),
+                         can_repair=False)
+    assert decision == Verification((CitationDecision(2, DROP),))
+    assert "nothing can be repaired" in model.calls[1][2]
+
+
+def test_a_send_back_with_nothing_left_to_repair_is_refused(passages) -> None:
+    # The marker's fact is withheld when it is kept as unverified, so nothing would go back.
+    corpus, matches, papers = passages
+    first, _ = ids(matches)
+    checked = check(1, brief(matches), payload(f"{GOOD} [1]. Training took days [2].", (1, first, GOOD)),
+                    matches, papers)
+    model = Recording("ACTION: [2] keep_unverified\nNEXT: writer", "ACTION: [2] keep_unverified\nNEXT: done")
+    decision, _ = verify(model.complete_text, checked.draft, checked.records, passage_texts(matches))
+    assert decision == Verification((CitationDecision(2, KEEP_UNVERIFIED),))
+    assert "nothing left to repair" in model.calls[1][2]

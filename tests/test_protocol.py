@@ -114,3 +114,97 @@ def test_an_id_cut_short_is_an_error_not_a_dropped_passage() -> None:
 def test_a_passage_named_twice_is_read_once() -> None:
     assert parse_lead(f"INSPECT: {ID1}, {ID1}, {ID2}, {ID2}, {ID1}") == Inspect(ids=(ID1, ID2))
     assert parse_lead(f"NEXT: writer\nPASSAGES: {ID1}, {ID1}").passages == (ID1,)
+
+
+# -- what the live runs on the local model wrote (review of M2d and M2e) ------------------
+
+
+@pytest.mark.parametrize(("reply", "read"), [
+    (f"NEXT: INSPECT: {ID1}, {ID2}", Inspect(ids=(ID1, ID2))),
+    (f"NEXT: inspect\nINSPECT: {ID1}", Inspect(ids=(ID1,))),
+    (f"NEXT: inspector\nINSPECT: {ID1}", Inspect(ids=(ID1,))),
+    ("NEXT: FINAL: 2", Final(attempt=2)),
+    ("NEXT: Final answer: attempt 1", Final(attempt=1)),
+    ("NEXT: abstain - nothing here is about zebras", Abstain(reason="nothing here is about zebras")),
+])
+def test_a_next_line_that_names_another_decision_is_that_decision(reply: str, read) -> None:
+    assert parse_lead(reply) == read
+
+
+def test_a_next_line_naming_a_decision_alone_asks_for_what_it_needs() -> None:
+    with pytest.raises(ProtocolError, match="passage ids"):
+        parse_lead("NEXT: inspect")
+    with pytest.raises(ProtocolError, match="reason"):
+        parse_lead("NEXT: abstain")
+    # Only the decision's own word: "finally" and "finalize" are not FINAL.
+    assert parse_lead("NEXT: researcher, finally writer\nBRIEF: x").steps == ("researcher", "finally", "writer")
+
+
+def test_ids_on_a_next_line_are_passages_not_steps() -> None:
+    # Live: NEXT: researcher: <ids> was read as the steps 'researcher', 'd', ... and refused.
+    assert parse_lead(f"NEXT: researcher: {ID1}\nBRIEF: find it") == Next(
+        steps=("researcher",), brief="find it", passages=(ID1,))
+    assert parse_lead(f"NEXT: writer: {ID1}, {ID2}\nPASSAGES: {ID2}") == Next(
+        steps=("writer",), passages=(ID1, ID2))
+
+
+def test_a_brief_or_claim_on_the_next_line_is_read() -> None:
+    # Live: NEXT: researcher BRIEF: ... on one line was read as the step 'brief'.
+    assert parse_lead("NEXT: researcher BRIEF: find direct comparisons") == Next(
+        steps=("researcher",), brief="find direct comparisons")
+    assert parse_lead(f"NEXT: writer, PASSAGES: {ID1}") == Next(steps=("writer",), passages=(ID1,))
+    assert parse_lead("NEXT: skeptic claim: it is faster") == Next(steps=("skeptic",), claim="it is faster")
+
+
+def test_a_skeptic_is_given_its_claim_beside_a_researchers_brief() -> None:
+    assert parse_lead("NEXT: researcher, skeptic\nBRIEF: find the training time\nCLAIM: training is fast") == Next(
+        steps=("researcher", "skeptic"), brief="find the training time", claim="training is fast")
+
+
+def test_words_in_brackets_and_filler_are_not_steps() -> None:
+    assert parse_lead("NEXT: the writer (to draft the answer)").steps == ("writer",)
+    assert parse_lead("NEXT: first the researcher, then the writer\nBRIEF: x").steps == ("researcher", "writer")
+    # A word that is no step is kept, for the contract to refuse by name.
+    assert parse_lead("NEXT: no writer needed").steps == ("no", "writer", "needed")
+
+
+@pytest.mark.parametrize(("line", "value"), [
+    ("BRIEF: find Sgr A*", "find Sgr A*"),
+    ("BRIEF: `Sgr A*`", "Sgr A*"),
+    ("BRIEF: **Sgr A***", "Sgr A*"),
+    ("**BRIEF:** find it", "find it"),
+    ("**BRIEF: find it**", "find it"),
+    ("BRIEF: ** find it **", "find it"),
+    ("BRIEF: the models'", "the models'"),
+    ('BRIEF: "a" or "b"', '"a" or "b"'),
+    ("BRIEF: **", ""),
+])
+def test_dressing_round_a_value_is_taken_off_and_a_star_in_a_word_stays(line: str, value: str) -> None:
+    assert fields(line) == [("BRIEF", value)]
+
+
+def test_a_retry_shows_the_unusable_reply_cut_short() -> None:
+    from verbatim.agents.protocol import RETRY_SHOWN, ask_twice
+
+    asked: list[str] = []
+
+    def ask(system: str, user: str) -> str:
+        asked.append(user)
+        return "x" * 5000 if len(asked) == 1 else "FINAL: 1"
+
+    assert ask_twice(ask, "system", "view", parse_lead) == (Final(1), ("x" * 5000, "FINAL: 1"))
+    assert "x" * RETRY_SHOWN in asked[1] and "x" * (RETRY_SHOWN + 1) not in asked[1]
+    assert "could not be used" in asked[1]
+
+
+def test_steps_after_a_brief_on_the_next_line_stay_steps() -> None:
+    # Review of the fix round: the writer step was read into the brief.
+    assert parse_lead("NEXT: researcher BRIEF: find the training time, then writer") == Next(
+        steps=("researcher", "writer"), brief="find the training time")
+    assert parse_lead("NEXT: researcher BRIEF: find X -> the writer -> verifier") == Next(
+        steps=("researcher", "writer", "verifier"), brief="find X")
+    assert parse_lead("NEXT: researcher, skeptic BRIEF: find X CLAIM: Y holds; then writer") == Next(
+        steps=("researcher", "skeptic", "writer"), brief="find X", claim="Y holds")
+    # A brief that names a step inside its words keeps them.
+    assert parse_lead("NEXT: researcher BRIEF: find what the writer of the paper reports") == Next(
+        steps=("researcher",), brief="find what the writer of the paper reports")

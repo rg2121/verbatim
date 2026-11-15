@@ -252,13 +252,18 @@ MAX_INSPECT = 4
 
 
 def lead_action_refused(action: Next | Inspect | Final | Abstain, *, board: Collection[str],
-                        attempts: Sequence[Attempt],
-                        steps: Sequence[str] = LEAD_STEPS) -> str | None:
+                        attempts: Sequence[Attempt], steps: Sequence[str] = LEAD_STEPS,
+                        attempts_left: int | None = None) -> str | None:
     """Why the Lead may not take `action` now, or None if it may. `board` holds the
-    ids of the passages found so far, `attempts` what has been written, and
-    `steps` the agents this run's Lead can send work to. Abstaining is always
-    legal."""
+    ids of the passages found so far, `attempts` what has been written, `steps`
+    the agents this run's Lead can send work to, and `attempts_left` the writer
+    attempts the budget still allows (None: no limit). Abstaining is always legal."""
     if isinstance(action, Next):
+        writers = action.steps.count("writer")
+        if attempts_left is not None and writers > attempts_left:
+            return ("no writer attempts are left: return an attempt with FINAL, or ABSTAIN"
+                    if attempts_left == 0 else
+                    f"only {attempts_left} writer attempt{'s' * (attempts_left != 1)} left")
         return _queue_refused(action, board, attempts, steps)
     if isinstance(action, Inspect):
         if not 0 < len(action.ids) <= MAX_INSPECT:
@@ -282,10 +287,15 @@ def _queue_refused(action: Next, board: Collection[str], attempts: Sequence[Atte
         return "a queue needs at least one step"
     if len(action.steps) > MAX_QUEUE:
         return f"a queue holds at most {MAX_QUEUE} steps"
-    if not action.brief and any(step in RESEARCH_STEPS for step in action.steps):
-        return "a researcher or skeptic step needs a BRIEF: line saying what to find"
+    if "researcher" in action.steps and not action.brief:
+        return ("a researcher step needs a BRIEF: line, below the NEXT line, saying what to find, "
+                "e.g. BRIEF: the training time of the big model")
+    if "skeptic" in action.steps and not (action.claim or action.brief):
+        return ("a skeptic step needs a CLAIM: line, below the NEXT line, with the claim to test, "
+                "e.g. CLAIM: the model is faster than recurrent models")
     if action.passages and "writer" not in action.steps:
-        return "PASSAGES: goes with a writer step"
+        return ("passage ids go with a writer step, as its PASSAGES; a researcher works from its "
+                "BRIEF, and INSPECT shows you passages in full")
     found, drafted = bool(board), bool(attempts)
     for step in action.steps:
         if step == "writer" and not found:

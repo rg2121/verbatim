@@ -111,12 +111,15 @@ class OutOfBudget(Exception):
 class Metered:
     """A model client that checks a branch's limits before every call, counting
     the calls `before` it, and records every call, failed ones too, as a ledger
-    step after it (I5). `at` is where the calls are made (`position()`)."""
+    step after it (I5). `at` is where the calls are made (`position()`). Each
+    step also goes to `sink`, the run's log, which keeps it if the node that made
+    the call fails before its steps reach the state."""
 
     def __init__(self, client: Any, allowance: Allowance, deadline: Deadline, name: str,
-                 at: Sequence[int | str], before: Sequence[Step] = ()) -> None:
+                 at: Sequence[int | str], before: Sequence[Step] = (),
+                 sink: list[Step] | None = None) -> None:
         self.client, self.allowance, self.deadline, self.name = client, allowance, deadline, name
-        self.at, self.before = tuple(at), list(before)
+        self.at, self.before, self.sink = tuple(at), list(before), sink
         self.steps: list[Step] = []
 
     def complete(self, system: str, user: str, schema: dict[str, Any]) -> Any:
@@ -139,10 +142,12 @@ class Metered:
             return getattr(self.client, method)(*arguments)
         finally:
             used = self.client.usage.since(before)
-            self.steps.append(Step(
-                key=(*self.at, len(self.steps)), kind="model", name=self.name,
-                cost=Cost(calls=max(used.calls, 1), tokens_in=used.prompt_tokens,
-                          tokens_out=used.output_tokens, seconds=used.seconds)))
+            step = Step(key=(*self.at, len(self.steps)), kind="model", name=self.name,
+                        cost=Cost(calls=max(used.calls, 1), tokens_in=used.prompt_tokens,
+                                  tokens_out=used.output_tokens, seconds=used.seconds))
+            self.steps.append(step)
+            if self.sink is not None:
+                self.sink.append(step)
 
 
 def serializer(records: Iterable[type] = RECORDS) -> JsonPlusSerializer:

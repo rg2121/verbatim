@@ -1,10 +1,11 @@
 """The Lead: what it reads, and who decides for it.
 
 Its view is split as the control contract says. FACTS are rendered by code: what
-the opening passages are about, the passages on the board and how each was found
-and cited, each attempt's counts and whether it may be returned (I10), the
-passages it inspected, and the limits left. NOTES are what other agents wrote:
-their opinion, under their name. Paper text is marked as data (I7).
+the opening passages are about, the passages on the board with a short excerpt,
+how each was found and cited and what the Verifier decided, how many the writer
+gets by default, each attempt's counts and text as shown and whether it may be
+returned (I10), the passages it inspected, and the limits left. NOTES are what other
+agents wrote: their opinion, under their name. Paper text is marked as data (I7).
 
 A LeadPolicy makes the decision. AgentPolicy asks a model in the line protocol and
 sends an unusable or illegal reply back once; the RulePolicy fixture (M3) will
@@ -16,17 +17,24 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 
+from verbatim import config
 from verbatim.agents.contract import (
+    DROP,
     FAILED,
+    KEEP,
+    KEEP_UNVERIFIED,
     PASSED,
+    REPAIR,
     return_refused,
 )
 from verbatim.agents.protocol import ProtocolError, ask_twice, parse_lead
 from verbatim.agents.roster import LEAD_SYSTEM
 from verbatim.agents.state import Abstain, CitationRecord, Draft, Final, Inspect, Next, Note
+from verbatim.agents.toolbox import as_data, excerpt
 
 Action = Next | Inspect | Final | Abstain
-
+DECIDED = {KEEP: "kept it", REPAIR: "sent it back for repair", DROP: "dropped it",
+           KEEP_UNVERIFIED: "kept it as unverified"}
 
 
 class LeadPolicy(Protocol):
@@ -55,41 +63,65 @@ class AgentPolicy:
 def lead_view(question: str, *, subject: str | None, closeness: float | None,
               board: Sequence[Mapping[str, Any]], drafts: Sequence[Draft],
               records: Sequence[CitationRecord], inspected: Sequence[Mapping[str, Any]],
-              notes: Sequence[Note], limits: str, steps: Sequence[str]) -> str:
+              notes: Sequence[Note], limits: str, steps: Sequence[str], writer_default: int = 0,
+              answers: Mapping[int, str] | None = None, hidden: int = 0) -> str:
     """What the Lead reads before each decision. `board` and `inspected` are
-    passage rows (tools.passage_rows), each board row with how it was found."""
+    passage rows (tools.passage_rows), the board's in the order found, each with
+    how it was found; the writer's default passages are the first
+    `writer_default` of them, and `hidden` more are on the board, not shown
+    (graphs.board_shown). `answers` holds each attempt's text as it would be
+    shown. Passages, answers and notes are each marked as data (I7)."""
     shown = [f"QUESTION: {question}", "", "FACTS (computed by code):"]
     if subject:
         close = f"; closeness to the question {closeness:.2f}" if closeness is not None else ""
         shown.append(f'The opening passages are about: "{subject}"{close}. '
-                     "Below 0.65 they are probably about another subject.")
-    shown += ["", f"PASSAGES ON THE BOARD ({len(board)}):"]
+                     f"Below {config.SUBJECT_WARN_BELOW:.2f} they are probably about another subject.")
+    counted = f"{len(board) + hidden}, the first {len(board)} shown here" if hidden else f"{len(board)}"
+    shown += ["", f"PASSAGES ON THE BOARD ({counted}), in the order found:"]
     cited: dict[str, list[str]] = {}
     for record in records:
-        result = "passed" if record.check == PASSED else "failed" if record.check == FAILED else "not checked"
+        check = "passed" if record.check == PASSED else "failed" if record.check == FAILED else "not checked"
+        decided = f"; the verifier {DECIDED[record.decision]}" if record.decision else ""
         cited.setdefault(record.chunk_id, []).append(
-            f"attempt {record.attempt} cites it as [{record.marker}]: {result}")
+            f"attempt {record.attempt} cites it as [{record.marker}]: check {check}{decided}")
     for row in board:
         uses = "; ".join(cited.get(row["chunk_id"], ())) or "not cited yet"
         shown.append(f"- {row['chunk_id']}  {row['arxiv_id']}, {row['locator']}  "
                      f"found by {row['found']}  ({uses})")
+        shown.append("  " + as_data("passage", excerpt(row["text"])))
+    if hidden:
+        shown.append(f"{_count(hidden, 'more passage')}, found lower in the searches that found these, "
+                     f"{'are' if hidden != 1 else 'is'} not shown.")
+    shown.append(f"Unless a PASSAGES line names others, the writer gets the first {writer_default} "
+                 "passages listed." if board else
+                 "There are no passages yet: a writer step needs research before it.")
     attempts = [draft.attempt for draft in drafts]
-    shown += ["", "ATTEMPTS:" if drafts else "ATTEMPTS: none yet"]
+    shown += ["", "ATTEMPTS (counted as shown, after the verifier's decisions):" if drafts
+              else "ATTEMPTS: none yet"]
     for draft in drafts:
         tally = draft.tally
         made = f"repair of attempt {draft.revises}" if draft.revises is not None else "draft"
         why = return_refused(draft.number, attempts)
+        clean = ("; the check found nothing to fix in it"
+                 if why is None and tally.verified and not (tally.failed or tally.unbacked or tally.uncited)
+                 else "; it has no verified citation" if not tally.verified else "")
         shown.append(f"- attempt {draft.number} ({made}): {_count(tally.verified, 'verified citation')}, "
                      f"{_count(tally.failed, 'failed check')}, {_count(tally.unbacked, 'unbacked sentence')}, "
                      f"{_count(tally.uncited, 'uncited claim')}; "
-                     + ("it may be returned" if why is None else f"it may not be returned: {why}"))
+                     + ("it may be returned" if why is None else f"it may not be returned: {why}") + clean)
+        if answers and draft.number in answers:
+            shown.append("  " + as_data("answer", answers[draft.number]))
     if inspected:
         shown += ["", "PASSAGES YOU INSPECTED:"]
-        shown += [f'<passage id="{row["chunk_id"]}">{row["text"]}</passage>' for row in inspected]
+        shown += [as_data("passage", row["text"], id=row["chunk_id"]) for row in inspected]
     shown += ["", f"LIMITS: {limits}", "", "NOTES (written by other agents):" if notes else "NOTES: none"]
-    shown += [f"- {note.agent}: {note.text}" for note in notes]
-    shown += ["", f"STEPS: {', '.join(steps)}",
-              "Reply with exactly one line: NEXT:, INSPECT:, FINAL: or ABSTAIN:."]
+    shown += [as_data("note", note.text, **{"from": note.agent}) for note in notes]
+    shown += ["", f"STEPS YOU CAN QUEUE: {', '.join(steps)}",
+              "Return an attempt with FINAL once one may be returned, the check found nothing to fix "
+              "in it, and it answers the question.",
+              "Start your reply with one decision line: NEXT:, INSPECT:, FINAL: or ABSTAIN:. Below a NEXT "
+              "line, on lines of their own: BRIEF: for a researcher, CLAIM: for a skeptic, and PASSAGES: "
+              "only to give the writer other passages than its default."]
     return "\n".join(shown)
 
 

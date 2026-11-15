@@ -27,6 +27,7 @@ from verbatim.agents.contract import (
 from verbatim.agents.graphs import Deps, run
 from verbatim.agents.runtime import checkpoints
 from verbatim.agents.scoped import ScopedCorpus
+from verbatim.agents.state import Inspect
 from verbatim.answers import Usage, answer_from_matches
 from verbatim.contracts import Budget
 from verbatim.retrieval import default_search_options, hybrid_search
@@ -125,8 +126,10 @@ def test_the_shortest_path_is_v1s_plain_ask_and_two_lead_calls(store) -> None:
     assert model.calls[2] == v1.calls[0]
     # I4: what is shown is the checked attempt, unreworded.
     assert outcome.answer.text == f"{GOOD} [1]." and len(outcome.answer.citations) == 1
-    # I5: every model call is a ledger step, in the order made.
-    assert [step.name for step in outcome.ledger] == ["describer", "lead", "writer", "lead"]
+    # I5: every model call is a ledger step, in the order made, and so is each decision.
+    assert [(step.kind, step.name) for step in outcome.ledger] == [
+        ("model", "describer"), ("model", "lead"), ("decision", "lead"), ("model", "writer"),
+        ("model", "lead"), ("decision", "lead")]
     assert sum(step.cost.calls for step in outcome.ledger) == 4
 
 
@@ -294,17 +297,19 @@ def test_a_call_that_fails_is_still_counted(store) -> None:
                   cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1")
     outcome = ask(store, model)
     assert outcome.status == COMPLETE
-    assert [step.name for step in outcome.ledger] == ["describer", "lead", "writer", "writer", "lead"]
+    assert [step.name for step in outcome.ledger if step.kind == "model"] == [
+        "describer", "lead", "writer", "writer", "lead"]
 
 
 def test_a_writer_that_cannot_write_in_the_format_hands_back_to_the_lead(store) -> None:
     from verbatim.answers import FormatError
 
-    model = Model("Machine translation results", "NEXT: writer", FormatError("no", "a"),
+    # The rest of the queue is dropped: there is no draft for the verifier.
+    model = Model("Machine translation results", "NEXT: writer, verifier", FormatError("no", "a"),
                   FormatError("no", "b"), "ABSTAIN: the writer could not answer")
     outcome = ask(store, model)
     assert outcome.status == ABSTAINED
-    assert "writer: its write could not be read, twice" in model.calls[-1][2]
+    assert '<note from="writer">its write could not be read, twice</note>' in model.calls[-1][2]
 
 
 def test_the_verifiers_research_request_reaches_the_lead_as_a_note(store) -> None:
@@ -312,7 +317,7 @@ def test_the_verifiers_research_request_reaches_the_lead_as_a_note(store) -> Non
                   "ACTION: [2] keep_unverified\nNEXT: done\nRESEARCH: who measured dropout", "FINAL: 1")
     outcome = ask(store, model)
     assert outcome.status == COMPLETE
-    assert "verifier: on attempt 1, asks for research: who measured dropout" in model.calls[-1][2]
+    assert '<note from="verifier">on attempt 1, asks for research: who measured dropout</note>' in model.calls[-1][2]
 
 
 def test_a_repair_goes_to_the_lead_not_back_to_the_verifier(store) -> None:
@@ -339,7 +344,7 @@ def test_the_lead_can_give_the_writer_other_passages(store) -> None:
     assert second in writer_prompt and chunk_of(store, FIRST) not in writer_prompt
 
 
-def test_the_leads_turns_and_the_writers_attempts_are_capped(store, monkeypatch) -> None:
+def test_the_leads_turns_are_capped(store, monkeypatch) -> None:
     from verbatim.agents import graphs
 
     first = chunk_of(store, FIRST)
@@ -347,9 +352,389 @@ def test_the_leads_turns_and_the_writers_attempts_are_capped(store, monkeypatch)
     looping = Model("Machine translation results", f"INSPECT: {first}", f"INSPECT: {first}")
     outcome = ask(store, looping)
     assert outcome.status == BUDGET_EXHAUSTED and "turns" in outcome.reason
-    monkeypatch.setattr(graphs, "MAX_LEAD_TURNS", 12)
-    one_attempt = Model("Machine translation results", "NEXT: writer", failed_draft(store),
-                        "ACTION: [2] repair\nNEXT: writer")
-    outcome = ask(store, one_attempt, budget=Budget(max_attempts=1))
-    assert outcome.status == BUDGET_EXHAUSTED and outcome.returned == 1
-    assert "attempts reached the limit" in outcome.reason
+    assert len(looping.calls) == 3
+
+
+def test_a_lead_that_calls_no_model_is_capped_by_its_turns(store) -> None:
+    # The turn cap counts decisions, not model calls, so a rule policy cannot loop.
+    class Inspecting:
+        def decide(self, view, refuse, ask):
+            return Inspect(ids=(first,))
+
+    first = chunk_of(store, FIRST)
+    outcome = ask(store, Model("Machine translation results"), policy=Inspecting())
+    assert outcome.status == BUDGET_EXHAUSTED and "12 turns" in outcome.reason
+    assert sum(step.kind == "decision" for step in outcome.ledger) == 12
+
+
+def test_a_draft_with_no_attempt_left_is_not_sent_to_the_verifier(store) -> None:
+    # Nothing could go back, so the Verifier is not paid for; the Lead sees no attempts left.
+    model = Model("Machine translation results", "NEXT: writer", failed_draft(store),
+                  "NEXT: writer", "FINAL: 1")
+    outcome = ask(store, model, budget=Budget(max_attempts=1))
+    assert outcome.status == COMPLETE and outcome.returned == 1
+    assert [kind for kind, _, _ in model.calls] == ["judge", "text", "complete", "text", "text"]
+    assert "1 writer attempt left" in model.calls[1][2] and "0 writer attempts left" in model.calls[3][2]
+    assert "no writer attempts are left" in model.calls[4][2]  # the second writer step was refused
+
+
+def test_a_verifier_the_lead_queues_with_no_attempt_left_cannot_send_back(store) -> None:
+    model = Model("Machine translation results", "NEXT: writer, verifier", failed_draft(store),
+                  "ACTION: [2] repair\nNEXT: writer", "ACTION: [2] drop\nNEXT: done", "FINAL: 1")
+    outcome = ask(store, model, budget=Budget(max_attempts=1))
+    assert outcome.status == COMPLETE and len(outcome.answer.citations) == 1
+    assert "NO WRITER ATTEMPTS ARE LEFT" in model.calls[3][2]
+    assert "nothing can be repaired" in model.calls[4][2]
+
+
+# -- the review of M2d and M2e: what the local model wrote, and the paths it found --------
+
+
+def test_a_next_line_that_names_inspect_is_read_as_inspect(store) -> None:
+    # Live, the Lead's first reply was NEXT: INSPECT: <ids> in 8 runs of 8.
+    first = chunk_of(store, FIRST)
+    model = Model("Machine translation results", f"NEXT: INSPECT: {first}", "NEXT: writer",
+                  cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1")
+    outcome = ask(store, model)
+    assert outcome.status == COMPLETE
+    assert f'<passage id="{first}">{PASSAGE}</passage>' in model.calls[2][2]
+
+
+def test_the_lead_reads_an_excerpt_of_each_passage_and_what_the_writer_gets(store) -> None:
+    # Live, the Lead tried to inspect in 11 of 12 first turns: its view had ids and no words.
+    model = Model("Machine translation results", "ABSTAIN: off topic")
+    ask(store, model)
+    view = model.calls[1][2]
+    assert f"- {chunk_of(store, FIRST)}  2608.11111v1, p. 1  found by opening (rank 1)" in view
+    assert f"  <passage>{PASSAGE}</passage>" in view and f"  <passage>{OTHER}</passage>" in view
+    assert "the writer gets the first 2 passages listed" in view
+    assert "STEPS YOU CAN QUEUE: researcher, skeptic, writer, verifier" in view
+
+
+def test_after_research_the_writer_gets_what_it_found_after_the_opening_passages(store) -> None:
+    first, second = chunk_of(store, FIRST), chunk_of(store, SECOND)
+    model = Model("Machine translation results",
+                  "NEXT: researcher, writer\nBRIEF: how dropout was applied",
+                  "CALL: search_chunks\nquery: dropout sub-layer", "DONE: dropout of 0.1",
+                  cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1")
+    deps = Deps(scope=ScopedCorpus(store), embedder=Embedder(), model=model,
+                search={**SEARCH, "limit": 1})
+    outcome = run(QUESTION, deps)
+    assert outcome.status == COMPLETE and outcome.state["opening"] == [first]
+    assert outcome.state["drafts"][0].brief.passage_ids == (first, second)
+    assert "the writer gets the first 2 passages listed" in model.calls[-1][2]
+
+
+def test_a_writer_with_no_passages_is_not_called(store) -> None:
+    # Research first is legal on an empty board; if it finds nothing, nothing is written.
+    model = Model("NEXT: researcher, writer\nBRIEF: find anything", "CALL: search_chunks\nquery: BLEU",
+                  "DONE: nothing found", "ABSTAIN: nothing in the corpus matches")
+    deps = Deps(scope=ScopedCorpus(store, [FIRST, SECOND]), embedder=Embedder(), model=model,
+                search=SEARCH)
+    outcome = run(QUESTION, deps)
+    assert outcome.status == ABSTAINED and "complete" not in [kind for kind, _, _ in model.calls]
+    assert '<note from="writer">it was given no passages to write from</note>' in model.calls[-1][2]
+
+
+def two_passed(store) -> dict:
+    first, second = chunk_of(store, FIRST), chunk_of(store, SECOND)
+    return cite(f"{GOOD} [1]. Dropout was applied to every sub-layer [2].",
+                (1, first, GOOD), (2, second, "Dropout of 0.1 was applied"))
+
+
+def test_a_repair_of_what_the_verifier_removed_can_be_returned(store) -> None:
+    # Review of M2d: a passed citation sent back for repair barred every repair, under
+    # v1's refusal, as long as attempts were compared before the Verifier's decisions.
+    first = chunk_of(store, FIRST)
+    model = Model("Machine translation results", "NEXT: writer", two_passed(store),
+                  "NEXT: verifier", "ACTION: [2] repair\nNEXT: writer",
+                  cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 2")
+    outcome = ask(store, model)
+    assert outcome.status == COMPLETE and outcome.returned == 2
+    first_attempt = outcome.state["drafts"][0]
+    assert (first_attempt.tally.verified, first_attempt.tally.passages) == (1, (first,))
+
+
+def test_the_lead_reads_the_verifiers_decisions_and_the_counts_as_shown(store) -> None:
+    model = Model("Machine translation results", "NEXT: writer", two_passed(store),
+                  "NEXT: verifier", "ACTION: [2] drop\nNEXT: done", "FINAL: 1")
+    outcome = ask(store, model)
+    view = model.calls[-1][2]
+    assert "attempt 1 cites it as [2]: check passed; the verifier dropped it" in view
+    assert "- attempt 1 (draft): 1 verified citation, 1 failed check" in view
+    assert f"  <answer>{GOOD} [1]. Dropout was applied to every sub-layer [unverified].</answer>" in view
+    assert outcome.tally.verified == 1 and "[unverified]" in outcome.answer.text
+
+
+def test_a_run_that_fails_keeps_every_step_it_took(store) -> None:
+    # I5: the failed call and the steps before it, though the node that made it failed.
+    model = Model("Machine translation results", "NEXT: writer", RuntimeError("the model server went away"))
+    outcome = ask(store, model)
+    assert outcome.status == ERROR
+    assert [(step.kind, step.name) for step in outcome.ledger] == [
+        ("model", "describer"), ("model", "lead"), ("decision", "lead"), ("model", "writer")]
+    assert sum(step.cost.calls for step in outcome.ledger) == 3
+
+
+def test_the_time_limit_is_the_budgets(store) -> None:
+    model = Model()
+    outcome = ask(store, model, budget=Budget(max_seconds=0))
+    assert outcome.status == BUDGET_EXHAUSTED and "deadline" in outcome.reason and model.calls == []
+
+
+def test_the_verifier_may_decide_on_a_marker_with_no_cite_line(store) -> None:
+    # Live, both first Verifier replies on such a draft decided on that marker, and were refused.
+    first = chunk_of(store, FIRST)
+    dangling = cite(f"{GOOD} [1]. Training took three and a half days [2].", (1, first, GOOD))
+    model = Model("Machine translation results", "NEXT: writer", dangling,
+                  "ACTION: [2] drop\nNEXT: done", "FINAL: 1")
+    outcome = ask(store, model)
+    assert outcome.status == COMPLETE and len(model.calls) == 5
+
+
+def test_the_subject_threshold_is_the_configured_one(store, monkeypatch) -> None:
+    from verbatim import config
+
+    monkeypatch.setattr(config, "SUBJECT_WARN_BELOW", 0.5)
+    model = Model("Machine translation results", "ABSTAIN: off topic")
+    ask(store, model)
+    assert "Below 0.50 they are probably about another subject" in model.calls[1][2]
+
+
+# -- the paths between steps, each held by a test (the review's mutations) ----------------
+
+
+def test_the_leads_passages_are_for_the_next_writer_step(store) -> None:
+    first, second = chunk_of(store, FIRST), chunk_of(store, SECOND)
+    model = Model("Machine translation results", f"NEXT: writer, writer\nPASSAGES: {second}",
+                  cite("Dropout of 0.1 was applied [1].", (1, second, "Dropout of 0.1 was applied")),
+                  cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 2")
+    outcome = ask(store, model)
+    assert [d.brief.passage_ids for d in outcome.state["drafts"]] == [(second,), (first, second)]
+
+
+def test_a_writer_step_past_the_attempts_left_ends_the_run(store) -> None:
+    # The contract refuses a queue with more writer steps than attempts left, but a
+    # send-back can spend one of them before the queue's second writer step.
+    first = chunk_of(store, FIRST)
+    model = Model("Machine translation results", "NEXT: writer, writer", failed_draft(store),
+                  "ACTION: [2] repair\nNEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)))
+    outcome = ask(store, model, budget=Budget(max_attempts=2))
+    assert outcome.status == BUDGET_EXHAUSTED and "2 attempts reached the limit" in outcome.reason
+    assert len(outcome.state["drafts"]) == 2 and outcome.returned == 2
+
+
+def test_a_verifier_the_lead_queued_runs_once(store) -> None:
+    model = Model("Machine translation results", "NEXT: writer, verifier", failed_draft(store),
+                  "ACTION: [2] drop\nNEXT: done", "FINAL: 1")
+    outcome = ask(store, model)
+    assert outcome.status == COMPLETE
+    assert [step.name for step in outcome.ledger if step.kind == "model"].count("verifier") == 1
+
+
+def test_a_research_request_hands_the_run_back_to_the_lead(store) -> None:
+    model = Model("Machine translation results", "NEXT: writer, researcher\nBRIEF: who measured it",
+                  failed_draft(store), "ACTION: [2] drop\nNEXT: done\nRESEARCH: who measured dropout",
+                  "FINAL: 1")
+    outcome = ask(store, model)
+    assert outcome.status == COMPLETE and "researcher" not in [s.name for s in outcome.ledger]
+
+
+def test_a_repair_keeps_the_rest_of_the_queue(store) -> None:
+    first = chunk_of(store, FIRST)
+    model = Model("Machine translation results", "NEXT: writer, skeptic\nCLAIM: the model reaches 28.4 BLEU",
+                  failed_draft(store), "ACTION: [2] repair\nNEXT: writer",
+                  cite(f"{GOOD} [1].", (1, first, GOOD)),
+                  "CALL: search_chunks\nquery: BLEU fails", "DONE: nothing against it", "FINAL: 2")
+    outcome = ask(store, model)
+    assert outcome.status == COMPLETE and outcome.returned == 2
+    assert "YOUR TASK: the model reaches 28.4 BLEU" in model.calls[5][2]  # the skeptic's claim
+
+
+def test_an_incomplete_run_returns_the_first_attempt_by_rank_not_the_latest(store) -> None:
+    first, second = chunk_of(store, FIRST), chunk_of(store, SECOND)
+    sentence = "Dropout of 0.1 was applied to the output of each sub-layer of the model"
+    model = Model("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)),
+                  f"NEXT: writer\nPASSAGES: {second}", cite(f"{sentence} [1].", (1, second, sentence)))
+    outcome = ask(store, model, budget=Budget(max_calls=5))
+    assert outcome.status == BUDGET_EXHAUSTED and len(outcome.state["drafts"]) == 2
+    assert outcome.returned == 1  # tied on every count, so the earlier
+
+
+def test_the_board_is_listed_in_the_order_found() -> None:
+    from verbatim.agents.graphs import board_order, writer_default
+    from verbatim.agents.state import Evidence, Found
+
+    def found(chunk_id: str, round_: int, rank: int) -> Evidence:
+        return Evidence(chunk_id, "2608.11111v1", (Found(round_, "t", "q", rank, "a"),))
+
+    board = [found("a" * 20, 0, 2), found("b" * 20, 0, 1), found("c" * 20, 3, 2), found("d" * 20, 3, 1)]
+    assert board_order(board) == ["b" * 20, "a" * 20, "d" * 20, "c" * 20]
+    assert writer_default(["b" * 20, "a" * 20], board) == ("b" * 20, "a" * 20, "d" * 20, "c" * 20)
+    many = [found(f"{n:020x}", 5, n) for n in range(1, 30)]
+    assert len(writer_default(["b" * 20], [found("b" * 20, 0, 1), *many])) == 12
+    assert writer_default([], []) == ()
+
+
+def test_the_verifier_reviews_the_latest_attempt(store) -> None:
+    first, second = chunk_of(store, FIRST), chunk_of(store, SECOND)
+    sentence = "Dropout of 0.1 was applied to the output of each sub-layer of the model"
+    model = Model("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)),
+                  f"NEXT: writer, verifier\nPASSAGES: {second}", cite(f"{sentence} [1].", (1, second, sentence)),
+                  "ACTION: [1] keep\nNEXT: done", "FINAL: 2")
+    outcome = ask(store, model)
+    assert outcome.status == COMPLETE and "DRAFT (attempt 2):" in model.calls[5][2]
+
+
+def test_decisions_on_one_attempt_are_not_applied_to_another(store) -> None:
+    first = chunk_of(store, FIRST)
+    model = Model("Machine translation results", "NEXT: writer", failed_draft(store),
+                  "ACTION: [1] drop, [2] drop\nNEXT: done", "NEXT: writer",
+                  cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 2")
+    outcome = ask(store, model)
+    assert outcome.status == COMPLETE and outcome.returned == 2
+    assert outcome.answer.text == f"{GOOD} [1]." and len(outcome.answer.citations) == 1
+
+
+def test_a_repair_is_written_from_the_drafts_passages(store) -> None:
+    first, second = chunk_of(store, FIRST), chunk_of(store, SECOND)
+    flagged = cite("Dropout was applied to every sub-layer [1].", (1, second, "Dropout of 0.2 was applied"))
+    sentence = "Dropout of 0.1 was applied to the output of each sub-layer of the model"
+    model = Model("Machine translation results", f"NEXT: writer\nPASSAGES: {second}", flagged,
+                  "ACTION: [1] repair\nNEXT: writer", cite(f"{sentence} [1].", (1, second, sentence)),
+                  "FINAL: 2")
+    outcome = ask(store, model)
+    assert outcome.status == COMPLETE
+    repair = model.calls[4]
+    assert repair[0] == "revise" and second in repair[2] and first not in repair[2]
+
+
+def test_a_verifier_that_cannot_reply_hands_the_run_back_to_the_lead(store) -> None:
+    model = Model("Machine translation results", "NEXT: writer, researcher\nBRIEF: who measured it",
+                  failed_draft(store), "It looks fine.", "Still fine.", "FINAL: 1")
+    outcome = ask(store, model)
+    assert outcome.status == COMPLETE
+    assert '<note from="verifier">its replies could not be used, twice</note>' in model.calls[-1][2]
+
+
+def test_the_lead_reads_the_passages_it_inspected_last(store) -> None:
+    first, second = chunk_of(store, FIRST), chunk_of(store, SECOND)
+    model = Model("Machine translation results", f"INSPECT: {first}", f"INSPECT: {second}",
+                  "ABSTAIN: off topic")
+    ask(store, model)
+    third = model.calls[3][2]
+    assert f'<passage id="{second}">' in third and f'<passage id="{first}">' not in third
+
+
+# -- the review of the fix round ------------------------------------------------------------
+
+
+def test_the_board_is_listed_in_the_order_found_not_by_id(store) -> None:
+    # The opening's first passage has the larger id: "the first N listed" relies on the order.
+    first, second = chunk_of(store, FIRST), chunk_of(store, SECOND)
+    assert first > second
+    model = Model("Machine translation results", "ABSTAIN: off topic")
+    ask(store, model)
+    view = model.calls[1][2]
+    assert view.index(f"- {first}") < view.index(f"- {second}")
+
+
+def test_the_lead_reads_the_best_of_a_large_board(tmp_path: Path) -> None:
+    # Live, a researcher asked for 20 passages a search; with no cap the board ran past the
+    # model's context. The Lead reads the writer's passages and the 12 best others.
+    papers = {f"2609.{n:05d}v1": [f"Translation quality reported as BLEU number {n}."] for n in range(1, 9)}
+    papers |= {f"2609.{n:05d}v1": [f"Benchmark score number {n} on a held-out set."] for n in range(9, 41)}
+    corpus = chunked_corpus(tmp_path, papers)
+    with corpus:
+        model = Model("Translation results", "NEXT: researcher\nBRIEF: benchmark scores",
+                      "CALL: search_chunks\nquery: benchmark score held-out set\nlimit: 20",
+                      "DONE: twenty scores", "ABSTAIN: stop")
+        deps = Deps(scope=ScopedCorpus(corpus), embedder=Embedder(), model=model, search=SEARCH)
+        outcome = run("What translation quality is reported?", deps)
+    view = model.calls[-1][2]
+    board = outcome.state["board"]
+    assert len(board) == 28 and view.count("  <passage>") == 24
+    assert "PASSAGES ON THE BOARD (28, the first 24 shown here)" in view
+    assert "4 more passages, found lower in the searches that found these, are not shown." in view
+    assert "the writer gets the first 12 passages listed" in view
+
+
+def test_the_board_the_lead_reads_keeps_the_writers_passages_what_is_cited_and_each_searchs_best() -> None:
+    from verbatim.agents.graphs import BOARD_OTHERS, board_shown
+    from verbatim.agents.state import Evidence, Found
+
+    def found(n: int, round_: int, rank: int) -> Evidence:
+        return Evidence(f"{n:020x}", "2608.11111v1", (Found(round_, "t", "q", rank, "a"),))
+
+    opening = [found(n, 0, n) for n in range(1, 9)]  # 8 opening passages
+    research = [found(100 + n, 3, n) for n in range(1, 21)]  # one research step, ranks 1-20
+    skeptic = [found(200 + n, 5, n) for n in range(1, 21)]  # a later step, ranks 1-20
+    board = [*opening, *research, *skeptic]
+    default = tuple(e.chunk_id for e in opening[:8]) + tuple(e.chunk_id for e in research[:4])
+    cited = {skeptic[19].chunk_id}  # cited, though last in its search
+    shown = board_shown(board, default, cited)
+    assert shown[:12] == list(default)  # the writer's, first, as the view says
+    assert skeptic[19].chunk_id in shown
+    rest = [chunk_id for chunk_id in shown[12:] if chunk_id != skeptic[19].chunk_id]
+    assert len(rest) == BOARD_OTHERS == 12
+    # Each search's best in turn: the skeptic's 1st-4th, then the 5th to 8th of both.
+    assert rest == [e.chunk_id for e in research[4:8]] + [e.chunk_id for e in skeptic[:8]]
+    assert board_shown(board[:10], tuple(e.chunk_id for e in board[:10]), set()) == [
+        e.chunk_id for e in board[:10]]
+
+
+def test_a_writer_with_no_passages_ends_the_queue(store) -> None:
+    model = Model("NEXT: researcher, writer, skeptic\nBRIEF: find anything\nCLAIM: something holds",
+                  "CALL: search_chunks\nquery: BLEU", "DONE: nothing found", "ABSTAIN: nothing matches")
+    deps = Deps(scope=ScopedCorpus(store, [FIRST, SECOND]), embedder=Embedder(), model=model,
+                search=SEARCH)
+    outcome = run(QUESTION, deps)
+    assert outcome.status == ABSTAINED and "skeptic" not in [s.name for s in outcome.ledger]
+    assert outcome.state["queue"] == []
+
+
+def test_a_deadline_the_caller_sets_stands(store) -> None:
+    from verbatim.agents.runtime import Deadline
+
+    first = chunk_of(store, FIRST)
+    model = Model("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)),
+                  "FINAL: 1")
+    later = Deadline(at=10.0**12)
+    outcome = ask(store, model, budget=Budget(max_seconds=0), deadline=later)
+    assert outcome.status == COMPLETE
+
+
+def test_a_lead_turn_that_ends_in_a_protocol_failure_is_a_decision_step(store) -> None:
+    model = Model("Machine translation results", "I am thinking.", "Still thinking.")
+    outcome = ask(store, model)
+    assert outcome.status == PROTOCOL_FAILURE
+    assert [(s.kind, s.name) for s in outcome.ledger][-1] == ("decision", "lead")
+
+
+def test_a_skeptic_with_no_claim_works_from_the_brief(store) -> None:
+    model = Model("Machine translation results", "NEXT: skeptic\nBRIEF: the model reaches 28.4 BLEU",
+                  "CALL: search_chunks\nquery: BLEU fails", "DONE: nothing against it", "ABSTAIN: stop")
+    ask(store, model)
+    assert "YOUR TASK: the model reaches 28.4 BLEU" in model.calls[2][2]
+
+
+def test_a_researcher_is_told_of_at_most_ten_papers_by_name() -> None:
+    from verbatim.agents.graphs import _known
+    from verbatim.agents.state import Evidence, Found
+
+    board = [Evidence(f"{n:020x}", f"2609.{n:05d}v1", (Found(0, "t", "q", n, "opening"),))
+             for n in range(1, 14)]
+    known = _known(board)
+    assert known.startswith("13 passages from 13 papers: 2609.00001v1 (1), ")
+    assert known.endswith(", and 3 more") and known.count("(1)") == 10
+
+
+def test_a_marker_with_no_cite_line_the_verifier_drops_is_removed_in_the_repair(store) -> None:
+    first = chunk_of(store, FIRST)
+    dangling = cite(f"{GOOD} [1]. Training took three and a half days [2].", (1, first, GOOD))
+    model = Model("Machine translation results", "NEXT: writer", dangling,
+                  "ACTION: [2] drop\nNEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 2")
+    outcome = ask(store, model)
+    assert outcome.status == COMPLETE and outcome.returned == 2
+    repair = model.calls[4][2]
+    assert "Remove the marker [2]" in repair and "there is no CITE [2] line" not in repair

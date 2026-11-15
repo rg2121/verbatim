@@ -18,6 +18,21 @@ from verbatim.retrieval import default_search_options
 
 INSPECT_CHARACTERS = 6000
 CUT = " [cut]"
+EXCERPT = 300  # characters of a passage shown where its whole text is not
+
+
+def excerpt(text: str, characters: int = EXCERPT) -> str:
+    """A passage's first words, on one line, cut at a word and marked when cut."""
+    plain = " ".join(text.split())
+    return plain if len(plain) <= characters else plain[:characters].rsplit(" ", 1)[0] + " ..."
+
+
+def as_data(tag: str, text: str, **attributes: Any) -> str:
+    """Text marked as data (I7), in a tag whose closing the text cannot write:
+    a passage, a note or an answer holding "</tag>" would otherwise end its mark
+    and run on as the prompt's own words."""
+    marked = "".join(f' {name}="{value}"' for name, value in attributes.items())
+    return f"<{tag}{marked}>{text.replace(f'</{tag}', f'&lt;/{tag}')}</{tag}>"
 
 
 def call(name: str, arguments: dict[str, Any], corpus: ScopedCorpus, embedder: Any) -> Any:

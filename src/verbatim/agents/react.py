@@ -6,8 +6,8 @@ if it cannot be used. `act` runs the call through the toolbox on the scope (I11)
 and shows the result back marked as data (I7); a tool that refuses its arguments
 answers with the error, as v1's tool agent does. Passages a tool returns go on
 the board with how they were found, and every model and tool call is a ledger
-step (I5). An agent stops when it is done, at its step cap, or when the run's
-limits refuse its next call.
+step (I5). An agent stops when it is done, or when the run's limits refuse its
+next call; one that has made its last tool call gets one more turn, to say DONE.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 
 from verbatim.agents import toolbox
-from verbatim.agents.protocol import ask_twice, parse_step
+from verbatim.agents.protocol import ProtocolError, ask_twice, parse_step
 from verbatim.agents.runtime import Metered, OutOfBudget, position, require_checkpointable
 from verbatim.agents.state import (
     Allowance,
@@ -41,13 +41,15 @@ from verbatim.contracts import Cost
 from verbatim.tools import TOOL_SCHEMAS
 
 DONE, STEP_CAP, BUDGET, PROTOCOL = "done", "step cap", "budget", "protocol failure"
-SHOWN_PASSAGES, EXCERPT, RECORD_CHARACTERS = 8, 300, 1200
+SHOWN_PASSAGES, RECORD_CHARACTERS = 8, 1200
 
 
 @dataclass(frozen=True)
 class AgentSpec:
     """One ReAct agent: its name, the model role it calls, its prompt, the tools
-    it may call, its step cap, and the stance of what it finds."""
+    it may call, its step cap, the stance of what it finds, which of the Lead's
+    lines is its task (a researcher's BRIEF, a skeptic's CLAIM), and the prompt
+    of its last turn, which only reports (its own prompt when empty)."""
 
     name: str
     role: str
@@ -55,11 +57,14 @@ class AgentSpec:
     tools: tuple[str, ...]
     max_steps: int = 4
     stance: str = "direct"
+    brief_from: str = "brief"
+    last_turn: str = ""
 
 
 class AgentState(TypedDict, total=False):
     question: str
     brief: str
+    known: str  # what is on the board already, as the agent starts
     at: list[int | str]  # the wrapper's position, which every key in here starts with
     allowance: Allowance
     turns: Annotated[list[Turn], keyed_append]
@@ -76,18 +81,26 @@ def build_agent(spec: AgentSpec) -> Any:
 
     def think(state: AgentState, runtime: Runtime[Any]) -> Command:
         deps = runtime.context
-        turns = state.get("turns", [])
-        if len(turns) >= spec.max_steps:
-            return Command(goto=END, update={"status": STEP_CAP,
-                                             "note": f"it stopped at its cap of {spec.max_steps} tool calls"})
+        last = len(state.get("turns", [])) >= spec.max_steps  # its calls are spent: DONE only
+
+        def read(reply: str) -> ToolCall | Done:
+            action = parse_step(reply, schemas)
+            if last and isinstance(action, ToolCall):
+                raise ProtocolError(f"you have made your {spec.max_steps} tool calls: reply with "
+                                    "DONE: and what you found")
+            return action
+
         meter = Metered(deps.model.for_role(spec.role), state["allowance"], deps.deadline, spec.name,
-                        position(state["at"]), state.get("ledger", []))
+                        position(state["at"]), state.get("ledger", []), deps.sink)
         try:
-            action, _ = ask_twice(meter.complete_text, spec.system, view(spec, schemas, state),
-                                  lambda reply: parse_step(reply, schemas))
+            system = spec.last_turn if last and spec.last_turn else spec.system
+            action, _ = ask_twice(meter.complete_text, system, view(spec, schemas, state), read)
         except OutOfBudget as stop:
             return Command(goto=END, update={"ledger": meter.steps, "status": BUDGET, "note": str(stop)})
         update: dict[str, Any] = {"ledger": meter.steps}
+        if action is None and last:  # what it found is on the board; only its word is missing
+            return Command(goto=END, update={**update, "status": STEP_CAP, "note": (
+                f"it made its {spec.max_steps} tool calls and could not say what it found")})
         if action is None:
             return Command(goto=END, update={**update, "status": PROTOCOL})
         if isinstance(action, Done):
@@ -106,6 +119,8 @@ def build_agent(spec: AgentSpec) -> Any:
             result = {"error": str(error)}
         step = Step(key=(*position(state["at"]), 0), kind="tool", name=call.tool,
                     cost=Cost(seconds=time.perf_counter() - started))
+        if deps.sink is not None:
+            deps.sink.append(step)
         query = str(arguments.get("query") or f"{call.tool} {json.dumps(arguments, default=str)}")
         round_ = int(state["at"][0]) if state["at"] else 0
         found = [Evidence(row["chunk_id"], row["arxiv_id"], (Found(
@@ -137,33 +152,43 @@ def render(result: Any) -> str:
         return f"error: {result['error']}"
     rows = passages_in(result)
     if rows:
-        shown = [f'<passage id="{row["chunk_id"]}" paper="{row["arxiv_id"]}" '
-                 f'page="{row.get("page", row.get("position"))}">{_excerpt(row["text"])}</passage>'
+        shown = [toolbox.as_data("passage", toolbox.excerpt(row["text"]), id=row["chunk_id"],
+                                 paper=row["arxiv_id"], page=row.get("page", row.get("position")))
                  for row in rows[:SHOWN_PASSAGES]]
         more = f", the first {SHOWN_PASSAGES} shown" if len(rows) > SHOWN_PASSAGES else ""
         return f"{len(rows)} passages{more}:\n" + "\n".join(shown)
     if not result:
         return "nothing found"
-    return f"<data>{json.dumps(result, default=str)[:RECORD_CHARACTERS]}</data>"
+    return toolbox.as_data("data", json.dumps(result, default=str)[:RECORD_CHARACTERS])
 
 
 def view(spec: AgentSpec, schemas: Mapping[str, Mapping[str, Any]], state: AgentState) -> str:
-    """What the agent reads each turn: its task, its tools, and what it has done."""
-    shown = [f"QUESTION: {state['question']}", f"YOUR TASK: {state['brief']}", "", "YOUR TOOLS:"]
+    """What the agent reads each turn: its task, what the board holds already, its
+    tools with the arguments each needs, and each call it made, written as a call
+    is written, with what came back."""
+    shown = [f"QUESTION: {state['question']}", f"YOUR TASK: {state['brief']}",
+             f"ALREADY ON THE BOARD: {state.get('known') or 'nothing yet'}", "", "YOUR TOOLS:"]
     for name, schema in schemas.items():
-        parameters = ", ".join(schema.get("parameters", {}).get("properties", {}))
-        shown.append(f"- {name}({parameters}): {schema['description']}")
+        parameters = schema.get("parameters", {})
+        needed = [key for key in parameters.get("properties", {}) if key in parameters.get("required", ())]
+        optional = [key for key in parameters.get("properties", {}) if key not in needed]
+        listed = "; ".join(part for part in (", ".join(needed),
+                                             "optional: " + ", ".join(optional) if optional else "") if part)
+        shown.append(f"- {name}({listed}): {schema['description']}")
     turns = state.get("turns", [])
     shown += ["", "WHAT YOU HAVE DONE:" if turns else "WHAT YOU HAVE DONE: nothing yet"]
     for turn in turns:
-        arguments = "; ".join(f"{key}: {value}" for key, value in turn.call.arguments)
-        shown += [f"{turn.number}. CALL: {turn.call.tool} ({arguments})", turn.shown]
-    shown += ["", f"TOOL CALLS LEFT: {spec.max_steps - len(turns)}",
-              "Reply with exactly one decision: CALL: <tool>, then one line per argument "
-              "(name: value); or DONE: <what you found, for the lead>."]
+        shown += [f"{turn.number}. You called:", f"CALL: {turn.call.tool}",
+                  *(f"{key}: {_written(value)}" for key, value in turn.call.arguments),
+                  "It returned:", turn.shown]
+    left = spec.max_steps - len(turns)
+    shown += ["", f"TOOL CALLS LEFT: {left}"]
+    shown.append("Reply with exactly one decision: CALL: <tool>, then one line per argument; "
+                 "or DONE: <what you found, for the lead>." if left > 0 else
+                 "Reply with DONE: and what you found, for the lead.")
     return "\n".join(shown)
 
 
-def _excerpt(text: str) -> str:
-    plain = " ".join(text.split())
-    return plain if len(plain) <= EXCERPT else plain[:EXCERPT].rsplit(" ", 1)[0] + " ..."
+def _written(value: Any) -> str:
+    """An argument as the agent writes it: pages as 2, 3."""
+    return ", ".join(str(item) for item in value) if isinstance(value, (list, tuple)) else str(value)

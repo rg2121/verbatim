@@ -21,7 +21,8 @@ from verbatim.agents import contract
 from verbatim.agents.contract import DROP, FAILED, PASSED, REMOVED, REPAIR, visible_status
 from verbatim.agents.protocol import ProtocolError, ask_twice, parse_verification
 from verbatim.agents.roster import VERIFIER_SYSTEM
-from verbatim.agents.state import CitationRecord, Draft, Verification, WriterBrief
+from verbatim.agents.state import CitationDecision, CitationRecord, Draft, Verification, WriterBrief
+from verbatim.agents.toolbox import as_data
 from verbatim.answers import (
     ANSWER_SCHEMA,
     SYSTEM_PROMPT,
@@ -39,6 +40,7 @@ from verbatim.reflection import (
     REPAIR_RULES,
     as_written,
     closest_words,
+    dangling,
     findings,
     passage_texts,
 )
@@ -50,6 +52,8 @@ PASSED_BUT_REPAIR = ("CITE [{marker}] quotes its passage word for word, but the 
                      "say what its sentence claims: cite a passage that does, or remove the claim.")
 DROPPED = ("Remove CITE [{marker}] and its marker [{marker}]: keep its sentence only if another "
            "citation backs it, otherwise remove the sentence.")
+DROPPED_MARKER = ("Remove the marker [{marker}]: keep its sentence only if another citation backs it, "
+                  "otherwise remove the sentence.")
 
 
 
@@ -107,10 +111,12 @@ def check(number: int, brief: WriterBrief, payload: dict[str, Any],
             attempt=number, line=line, marker=int(raw.get("marker") or line),
             chunk_id=cited[0], quote=cited[1], check=FAILED if cited in rejected else PASSED,
             reason=rejected.get(cited, "")))
+    texts = passage_texts(passages)
     draft = Draft(number=number, brief=brief, payload=payload, answer=answer,
-                  tally=contract.tally(answer, passage_texts(passages)),
+                  tally=contract.tally(answer, texts),
                   findings=tuple(findings(payload, answer, passages)),
-                  revises=brief.draft if brief.mode == REPAIR_MODE else None)
+                  revises=brief.draft if brief.mode == REPAIR_MODE else None,
+                  dangling=tuple(dangling(payload, list(texts.values()))))
     return Checked(draft, tuple(records))
 
 
@@ -136,23 +142,35 @@ def decide(records: Sequence[CitationRecord], verification: Verification) -> tup
                  for record in records)
 
 
-def repair_facts(draft: Draft, records: Sequence[CitationRecord]) -> tuple[str, ...]:
+def repair_facts(draft: Draft, records: Sequence[CitationRecord],
+                 decisions: Sequence[CitationDecision] = ()) -> tuple[str, ...]:
     """What a repair is sent: v1's findings in v1's order, less those about failed
-    citations the Verifier chose to drop or show as unverified; then a fixed line
-    for each passed citation it sent back, and one for each citation it dropped."""
+    citations, or markers with no CITE line, that the Verifier chose to drop or
+    show as unverified; then a fixed line for each passed citation it sent back,
+    and one for each citation or marker it dropped. `records` carry the decisions
+    on CITE lines; a marker with no CITE line has no record, so its decision is
+    read from the Verifier's `decisions`."""
     decision = {(record.chunk_id, record.quote): record.decision for record in records}
+    on_marker = {decided.marker: decided.decision for decided in decisions}
     rejected = draft.answer.rejected
     facts = [fact for item, fact in zip(rejected, draft.findings)
              if decision.get((item.chunk_id, item.quoted_text)) in (None, REPAIR)]
-    facts.extend(draft.findings[len(rejected):])  # markers with no CITE line, uncited claims
+    rest = draft.findings[len(rejected):]  # v1 lists the markers with no CITE line next
+    missing = list(zip(draft.dangling, rest))
+    facts.extend(fact for marker, fact in missing
+                 if not marker.isdigit() or on_marker.get(int(marker)) in (None, REPAIR))
+    facts.extend(rest[len(missing):])  # uncited claims
     facts.extend(PASSED_BUT_REPAIR.format(marker=record.marker) for record in records
                  if record.check == PASSED and record.decision == REPAIR)
     dropped = dict.fromkeys(record.marker for record in records if record.decision == DROP)
     facts.extend(DROPPED.format(marker=marker) for marker in dropped)
+    facts.extend(DROPPED_MARKER.format(marker=int(marker)) for marker, _ in missing
+                 if marker.isdigit() and on_marker.get(int(marker)) == DROP)
     return tuple(facts)
 
 
-def verifier_view(draft: Draft, records: Sequence[CitationRecord], texts: Mapping[str, str]) -> str:
+def verifier_view(draft: Draft, records: Sequence[CitationRecord], texts: Mapping[str, str],
+                  can_repair: bool = True) -> str:
     """What the Verifier reads, all rendered by code and all in the draft's own
     numbering, the one ACTION names: the draft as written, each citation's check,
     and every other problem the check found. Paper text is marked as data (I7)."""
@@ -172,7 +190,7 @@ def verifier_view(draft: Draft, records: Sequence[CitationRecord], texts: Mappin
                          + (f", cited as {named[0]}" if named else ""))
         hint = closest_words(record.quote, texts[record.chunk_id]) if record.chunk_id in texts else None
         if hint:
-            shown.append(f"    the closest words in its passage: <passage>{hint}</passage>")
+            shown.append(f"    the closest words in its passage: {as_data('passage', hint)}")
     shown.extend(f"- {fact}" for fact in draft.findings[len(draft.answer.rejected):])
     for sentence in unbacked_sentences(draft.answer, dict(texts)):
         # The check renumbered the markers; name the citations as the draft does.
@@ -187,6 +205,9 @@ def verifier_view(draft: Draft, records: Sequence[CitationRecord], texts: Mappin
         where = (f"quoted from {cited_as[problem.found_in][1]}, not {named}"
                  if problem.found_in in cited_as else f"not word for word in the passage cited as {named}")
         shown.append(f'- The quotation "{problem.quote}" is {where}')
+    if not can_repair:
+        shown += ["", "NO WRITER ATTEMPTS ARE LEFT: the draft cannot go back. Decide keep, drop "
+                      "or keep_unverified, then write NEXT: done."]
     return "\n".join(shown)
 
 
@@ -203,22 +224,41 @@ def _cited_as(draft: Draft, records: Sequence[CitationRecord]) -> dict[int, tupl
 
 
 def verify(ask: Callable[[str, str], str], draft: Draft, records: Sequence[CitationRecord],
-           texts: Mapping[str, str]) -> tuple[Verification | None, tuple[str, ...]]:
+           texts: Mapping[str, str], *, can_repair: bool = True) -> tuple[Verification | None, tuple[str, ...]]:
     """The Verifier's decision on one attempt, sent back once if it cannot be read
-    or is not legal; None after two, with every reply."""
+    or is not legal; None after two, with every reply. A marker the text uses with
+    no CITE line behind it is decided as a failed citation is: it is never shown
+    as verified. With no attempts left (`can_repair` false) nothing goes back."""
     checks: dict[int, tuple[str, ...]] = {}
     for record in records:  # every CITE line under a marker: two can share one
         checks[record.marker] = (*checks.get(record.marker, ()), record.check)
+    for marker in draft.dangling:
+        if marker.isdigit():
+            checks.setdefault(int(marker), (FAILED,))
 
     def read(reply: str) -> Verification:
         verification = parse_verification(reply)
+        if not can_repair and (verification.repair or any(
+                decided.decision == contract.REPAIR for decided in verification.decisions)):
+            raise ProtocolError("no writer attempts are left, so nothing can be repaired: decide "
+                                "keep, drop or keep_unverified, and write NEXT: done")
         if why := contract.verification_refused(verification, checks):
             raise ProtocolError(why)
-        if verification.repair and not repair_facts(draft, decide(records, verification)):
+        if verification.repair and not repair_facts(draft, decide(records, verification),
+                                                    verification.decisions):
             raise ProtocolError("there is nothing left to repair: write NEXT: done")
         return verification
 
-    return ask_twice(ask, VERIFIER_SYSTEM, verifier_view(draft, records, texts), read)
+    return ask_twice(ask, VERIFIER_SYSTEM, verifier_view(draft, records, texts, can_repair), read)
+
+
+def as_decided(draft: Draft, records: Sequence[CitationRecord], matches: Sequence[ChunkMatch],
+               papers: Mapping[str, Any]) -> Draft:
+    """The draft with its counts as it is shown once the Verifier's decisions on
+    it apply. I10 compares attempts as shown, so a repair that removes what the
+    Verifier removed loses nothing v1's refusal protects."""
+    shown = assemble(draft, records, matches, papers)
+    return replace(draft, tally=contract.tally(shown, passage_texts(matches)))
 
 
 def assemble(draft: Draft, records: Sequence[CitationRecord], matches: Sequence[ChunkMatch],

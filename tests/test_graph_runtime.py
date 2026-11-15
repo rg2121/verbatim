@@ -591,3 +591,21 @@ def test_checkpointing_overhead_is_measured(tmp_path) -> None:
     print(f"\ncheckpointing: {bare * 1000:.1f} ms a run without, {saved * 1000:.1f} ms with; "
           f"{writes:.0f} checkpoints a run, {each * 1000:.2f} ms each")
     assert writes > 0
+
+
+def test_a_call_that_fails_before_any_usage_is_one_call_and_reaches_the_log() -> None:
+    from verbatim.agents.runtime import Deadline, Metered
+    from verbatim.agents.state import Allowance
+    from verbatim.answers import Usage
+
+    class Refusing:
+        usage = Usage()
+
+        def complete_text(self, system: str, user: str) -> str:
+            raise ConnectionError("connection refused")
+
+    log: list = []
+    meter = Metered(Refusing(), Allowance(), Deadline(), "lead", (1, "lead", -1), sink=log)
+    with pytest.raises(ConnectionError):
+        meter.complete_text("system", "user")
+    assert [step.cost.calls for step in meter.steps] == [1] and log == meter.steps
