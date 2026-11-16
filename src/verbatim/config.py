@@ -47,6 +47,9 @@ PDF_DIR = _path("VERBATIM_PDF_DIR", "data/pdfs")
 HTML_DIR = _path("VERBATIM_HTML_DIR", "data/html")
 CHUNKS_PATH = _path("VERBATIM_CHUNKS_PATH", "data/chunks.jsonl")
 PAPERS_SNAPSHOT_PATH = _path("VERBATIM_PAPERS_SNAPSHOT_PATH", "data/papers.json")
+# v2's runs, saved after every step so a run stopped short can be resumed; a
+# finished run's are deleted. Beside the corpus, never in it.
+CHECKPOINTS_PATH = _path("VERBATIM_CHECKPOINTS_PATH", "data/checkpoints.db")
 # The retrieval answer key. Committed, unlike the corpus it scores.
 EVAL_PATH = _path("VERBATIM_EVAL_PATH", "evals/retrieval.jsonl")
 # Under data/, which git ignores: TRAINING-POLICY.md keeps the dataset private.

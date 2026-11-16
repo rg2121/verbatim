@@ -3,22 +3,25 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import hashlib
+import itertools
 import json
 from pathlib import Path
 import sqlite3
+import sys
 import time
+from typing import Any
 
 from verbatim import config
-from verbatim.agent import answer_question
+from verbatim.agents.contract import ABSTAINED, ERROR, marking
+from verbatim.agents.state import Step, spent
 from verbatim.answers import (
     Answer,
     OllamaCompletion,
     OllamaToolCaller,
     RoleCompletion,
     answer_from_matches,
-    subject_check,
 )
 from verbatim.arxiv import (
     MAX_IDS_PER_REQUEST,
@@ -34,6 +37,7 @@ from verbatim.chunking import (
     normalize_page_text,
 )
 from verbatim.citations import render_bibliography, render_locator
+from verbatim.contracts import Cost
 from verbatim.corpus import ChunkMatch, CorpusStore, PaperFilter
 from verbatim.downloads import DownloadedPaper, DownloadReport, download_papers
 from verbatim.embedding import FastEmbedEmbedder, embed_pending, embed_pending_papers
@@ -65,7 +69,6 @@ from verbatim.pipeline import (
 )
 from verbatim.references import references_from_file
 from verbatim.reranking import RERANKERS, default_reranker, rerank, shared_reranker
-from verbatim.research import research
 from verbatim.retrieval import default_search_options, hybrid_search, vector_search
 from verbatim.runs import ToolCallLog, record_run, recent_runs, render_runs
 from verbatim.sampling import export_sample
@@ -616,16 +619,17 @@ def run() -> None:
         help="Also search bibliographies, which are excluded by default",
     )
 
-    ask_parser = subparsers.add_parser("ask", help="Answer a question from the corpus, with citations")
-    ask_parser.add_argument("question")
+    ask_parser = subparsers.add_parser(
+        "ask", help="Answer a question from the corpus, with citations, through v2's team of agents")
+    ask_parser.add_argument("question", nargs="?", help="The question; left out with --resume")
     ask_parser.add_argument("--state", type=Path, default=config.STATE_PATH)
-    ask_parser.add_argument("--passages", type=int, default=config.ASK_PASSAGES, help="Passages to retrieve")
-    ask_parser.add_argument("--arxiv-id", help="Restrict the answer to one paper version")
+    ask_parser.add_argument("--passages", type=int, default=config.ASK_PASSAGES,
+                            help="Passages the opening search retrieves")
+    ask_parser.add_argument("--arxiv-id", help="Answer from one paper version alone, with no research step")
     ask_parser.add_argument("--model", default=config.EMBEDDING_MODEL, help="Embedding model")
     ask_parser.add_argument(
         "--plan", action="store_true",
-        help="Split the question into parts and retrieve for each, for "
-             "compound questions one retrieval cannot reach all of",
+        help="Ask the Lead to split the question into its parts and research each before writing",
     )
     ask_parser.add_argument(
         "--no-graph", dest="use_graph", action="store_false",
@@ -638,23 +642,19 @@ def run() -> None:
     )
     ask_parser.add_argument(
         "--llm",
-        help="Ollama model for every role without its own OLLAMA_MODEL_WRITER, _PLANNER, "
-             "_DESCRIBER or _REFLECTOR (default: $OLLAMA_MODEL or the first local model)",
+        help="Ollama model for every role without its own OLLAMA_MODEL_<ROLE> "
+             "(default: $OLLAMA_MODEL or the first local model)",
     )
-    ask_parser.add_argument(
-        "--supervisor", default="builtin", choices=["builtin", "langgraph"],
-        help="With --deep, which implementation climbs the ladder",
-    )
+    # Kept so a script that passes it is told why, rather than that it is unknown.
+    ask_parser.add_argument("--supervisor", help=argparse.SUPPRESS)
     ask_parser.add_argument(
         "--deep", action="store_true",
-        help="Retry with the next retrieval strategy until a citation verifies and "
-             "the passages are on-subject; no extra cost when the first attempt works",
+        help="Give the team a larger budget: more research, more attempts",
     )
     ask_parser.add_argument(
         "--tools",
         action="store_true",
-        help="Let the model route the question: recency and single-paper questions "
-             "go to metadata rather than passage search",
+        help="Tell the Lead the catalogue may answer the question: recent papers, or a named one",
     )
     ask_parser.add_argument(
         "--include-references",
@@ -670,7 +670,11 @@ def run() -> None:
         "--max-per-paper",
         type=int,
         default=config.ASK_MAX_PER_PAPER,
-        help="Cap passages taken from any one paper, so one source cannot dominate",
+        help="Cap passages the opening search takes from any one paper",
+    )
+    ask_parser.add_argument(
+        "--resume", nargs="?", const=LATEST_RUN, metavar="RUN",
+        help="Go on with a run that was stopped short: its id, or the latest when left out",
     )
 
     report_parser = subparsers.add_parser(
@@ -1735,165 +1739,7 @@ def run() -> None:
         for rank, match in enumerate(matches, start=1):
             print(format_match(rank, match, full=args.full))
     if args.command == "ask":
-        # Refuse flags that would be ignored rather than silently drop them.
-        if args.supervisor != "builtin" and not args.deep:
-            raise SystemExit(
-                "error: --supervisor only applies with --deep; without it "
-                "`ask` climbs no ladder. Add --deep or drop --supervisor."
-            )
-        if args.deep and args.tools:
-            raise SystemExit(
-                "error: --tools has no effect with --deep; the agent is the "
-                "last rung of the ladder. Drop one of the two."
-            )
-        if args.deep and args.use_compare:
-            raise SystemExit(
-                "error: --use-compare has no effect with --deep; the shape "
-                "router chooses the strategy. Drop one of the two."
-            )
-        if args.deep and args.plan:
-            raise SystemExit(
-                "error: --plan has no effect with --deep; the ladder answers "
-                "one question rather than splitting it. Drop one of the two."
-            )
-        if args.deep:
-            _refuse_ignored("--deep", "each rung of the ladder sets its own retrieval", {
-                "--arxiv-id": args.arxiv_id is not None,
-                "--include-references": args.include_references,
-                "--no-graph": not args.use_graph,
-                "--no-rerank": args.no_rerank,
-            })
-        if args.tools:
-            _refuse_ignored("--tools", "the model chooses what to search and how", {
-                "--arxiv-id": args.arxiv_id is not None,
-                "--include-references": args.include_references,
-                "--no-graph": not args.use_graph,
-                "--no-rerank": args.no_rerank,
-                "--use-compare": args.use_compare,
-                "--plan": args.plan,
-                "--passages": args.passages != config.ASK_PASSAGES,
-                "--max-per-paper": args.max_per_paper != config.ASK_MAX_PER_PAPER,
-                "--no-subject-check": args.no_subject_check,
-            })
-        with CorpusStore(args.state) as corpus, record_run(corpus, "ask", model=args.model, llm=args.llm, passages=args.passages) as run:
-            if args.deep:
-                from verbatim.orchestrator import _supervisor
-
-                embedder = FastEmbedEmbedder(model_name=args.model)
-                completion = RoleCompletion(args.llm)
-                # The ladder's last rung is the tool-choosing agent, which needs a caller.
-                tool_caller = OllamaToolCaller(config.role_model("planner", args.llm))
-                section, ledger = _supervisor(args.supervisor)(
-                    corpus, embedder, completion, args.question,
-                    caller=tool_caller,
-                    per_section=args.passages,
-                    max_per_paper=args.max_per_paper,
-                    check_subject=not args.no_subject_check,
-                )
-                answer = section.answer
-                run.record(citations=len(answer.citations),
-                           rejected=len(answer.rejected),
-                           declined=answer.declined,
-                           attempts=len(ledger.attempts),
-                           outcome=ledger.outcome)
-                print(answer.text)
-                if answer.citations:
-                    print("\nReferences")
-                    print(render_bibliography(answer.citations))
-                # Always show what was tried, not just what worked.
-                print(f"\n  {ledger.shape} question, {len(ledger.attempts)} attempt(s):")
-                for attempt in ledger.attempts:
-                    detail = attempt.error or attempt.verdict
-                    print(f"    {attempt.strategy:<8} {detail}")
-                for item in answer.rejected:
-                    print(f"\n! rejected citation ({item.reason}): {item.quoted_text[:80]!r}")
-                _flag_quotations(answer)
-                print(f"\n  {_usage_footer(completion, tool_caller)}")
-                return
-            if args.tools:
-                embedder = FastEmbedEmbedder(model_name=args.model)
-                completion = RoleCompletion(args.llm)
-                tool_caller = OllamaToolCaller(config.role_model("planner", args.llm))
-                answer, trace = answer_question(
-                    corpus, embedder, tool_caller, completion, args.question,
-                )
-                print(f"[route: {trace.describe()}]\n")
-                print(answer.text)
-                if answer.citations:
-                    print("\nReferences")
-                    print(render_bibliography(answer.citations))
-                for item in answer.rejected:
-                    print(f"\n! rejected citation ({item.reason}): {item.quoted_text[:80]!r}")
-                _flag_quotations(answer)
-                # Routing turns are model calls too, so both clients are billed.
-                print(f"\n  {_usage_footer(completion, tool_caller)}")
-                return
-            embedder = FastEmbedEmbedder(model_name=args.model)
-            completion = RoleCompletion(args.llm)
-            plan: list[str] = []
-            if args.plan:
-                answer, plan, matches = research(
-                    corpus, embedder, completion,
-                    lambda system, user: completion.complete_text(system, user),
-                    args.question,
-                    passages=args.passages,
-                    # Every flag plain `ask` honours applies to each part.
-                    max_per_paper=args.max_per_paper,
-                    arxiv_id=args.arxiv_id,
-                    include_references=args.include_references,
-                    **_search_options(args),
-                )
-            else:
-                matches = hybrid_search(
-                    corpus,
-                    embedder,
-                    args.question,
-                    limit=args.passages,
-                    arxiv_id=args.arxiv_id,
-                    max_per_paper=args.max_per_paper,
-                    include_references=args.include_references,
-                    **_search_options(args),
-                )
-                answer = answer_from_matches(corpus, completion, args.question, matches)
-            if len(plan) > 1:
-                # Show the split, so a reader can disagree with it.
-                print("Answered in parts:")
-                for part in plan:
-                    print(f"  - {part}")
-                print()
-            run.record(passages=len(matches),
-                       papers=len({m.chunk.arxiv_id for m in matches}),
-                       citations=len(answer.citations),
-                       rejected=len(answer.rejected),
-                       declined=answer.declined)
-            subject = None
-            closeness = None
-            if matches and not args.no_subject_check:
-                # Ask what the passages discuss, not whether they are relevant.
-                subject, closeness = subject_check(
-                    completion, embedder, args.question, matches
-                )
-            # Computed while the corpus is open; printed with the answer.
-            evidence = describe_evidence(
-                corpus, args.question, matches, subject=subject, closeness=closeness
-            )
-        print(answer.text)
-        if answer.citations:
-            print("\nReferences")
-            print(render_bibliography(answer.citations))
-        # Always say what the answer rests on: some failures are invisible to
-        # every detector tried, so the reader judges.
-        for line in evidence.lines():
-            print(f"  {line}")
-        if subject and closeness is not None and closeness < config.SUBJECT_WARN_BELOW:
-            # A warning, never a suppression: the similarity ranges overlap.
-            print(f"\n  ! these passages are about: {subject}")
-            print(f"    which may not be what you asked ({closeness:.2f} similarity)")
-        for item in answer.rejected:
-            # A rejected citation is what this tool exists to catch, so it is shown.
-            print(f"\n! rejected citation ({item.reason}): {item.quoted_text[:80]!r}")
-        _flag_quotations(answer)
-        print(f"\n  {_usage_footer(completion)}")
+        _ask(args, ask_parser)
 
     if args.command == "report":
         from verbatim.report import build_report, render_markdown
@@ -2073,6 +1919,129 @@ def _refuse_ignored(mode: str, reason: str, given: dict[str, bool]) -> None:
 
 def _percent(part: int, whole: int) -> str:
     return f"{part / max(whole, 1):.0%}"
+
+
+LATEST_RUN = "latest"  # `ask --resume` with no id: the run stopped last
+# ask's settings: how a run was asked, as plain values, kept with its checkpoints;
+# with the corpus it read ("state"), on which alone it can be resumed.
+ASK_SETTINGS = ("passages", "arxiv_id", "model", "llm", "use_graph", "no_rerank", "use_compare",
+                "include_references", "no_subject_check", "max_per_paper", "deep", "plan", "tools")
+
+
+def _ask(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Answer a question through v2's team, or go on with a run stopped short.
+
+    Every result that is not complete says so first (I2), then the answer, its
+    references and what it rests on, as v1 shows them, then which agents worked
+    and what the run cost, from its ledger (I5).
+    """
+    from uuid import uuid4
+
+    from verbatim.agents import graphs
+    from verbatim.agents.runtime import checkpoints
+    from verbatim.agents.scoped import ScopedCorpus
+
+    if args.supervisor is not None:
+        raise SystemExit("error: --supervisor is gone: v2 answers through one supervisor, its Lead. "
+                         "Drop --supervisor.")
+    if args.resume is not None:
+        if args.question is not None:
+            raise SystemExit("error: --resume goes on with a stopped run's own question; drop the question.")
+        parsed, defaults = vars(args), vars(parser.parse_args([]))
+        _refuse_ignored("--resume", "a resumed run keeps the settings it was asked with", {
+            f"--{name.replace('_', '-')}": parsed[name] != defaults[name]
+            for name in ASK_SETTINGS if name != "use_graph"} | {"--no-graph": not args.use_graph})
+    elif args.question is None:
+        raise SystemExit("error: ask needs a question, or --resume to go on with a stopped run.")
+    if args.arxiv_id is not None:
+        for flag, given in (("--plan", args.plan), ("--tools", args.tools)):
+            if given:
+                raise SystemExit(f"error: {flag} has no effect with --arxiv-id: a run kept to one "
+                                 "paper does no research. Drop one of the two.")
+    with CorpusStore(args.state) as corpus, checkpoints(config.CHECKPOINTS_PATH) as saver:
+        if args.resume is not None:
+            thread = graphs.latest_thread(saver) if args.resume == LATEST_RUN else args.resume
+            saved = graphs.saved_settings(saver, thread) if thread else None
+            if saved is None:
+                raise SystemExit("error: no stopped run to resume" if thread is None
+                                 else f"error: no stopped run {thread}")
+            question, settings = saved
+            if settings.get("state") != str(args.state.resolve()):
+                raise SystemExit(f"error: this run read {settings.get('state')}: resume it with "
+                                 f"--state {settings.get('state')}")
+        else:
+            thread, question = uuid4().hex[:12], args.question
+            settings = {name: getattr(args, name) for name in ASK_SETTINGS} | {"state": str(args.state.resolve())}
+        scope = ScopedCorpus(corpus)
+        deps = graphs.ask_deps(settings, scope, FastEmbedEmbedder(model_name=settings["model"]),
+                               RoleCompletion(settings["llm"]))
+        with record_run(corpus, "ask", model=settings["model"], llm=settings["llm"],
+                        passages=settings["passages"], thread=thread,
+                        resumed=args.resume is not None) as recorded:
+            try:
+                outcome = graphs.run(question, deps, saver=saver, thread_id=thread, settings=settings,
+                                     resume=args.resume is not None)
+            except KeyboardInterrupt:
+                print(f"\nstopped: go on with `verbatim ask --resume {thread}`", file=sys.stderr)
+                raise SystemExit(130) from None
+            drafts = {draft.number: draft for draft in outcome.state.get("drafts", [])}
+            shown = (drafts[outcome.returned].brief.passage_ids if outcome.returned in drafts
+                     else tuple(outcome.state.get("opening", [])))
+            matches = graphs.passages_for(scope, shown) if outcome.status != ERROR else []
+            evidence = describe_evidence(corpus, question, matches, subject=outcome.state.get("subject"),
+                                         closeness=outcome.state.get("closeness"))
+            answer = outcome.answer
+            recorded.record(status=outcome.status, attempts=len(drafts), calls=spent(outcome.ledger).calls,
+                            passages=len(matches), papers=len({m.chunk.arxiv_id for m in matches}),
+                            citations=len(answer.citations) if answer else 0,
+                            rejected=len(answer.rejected) if answer else 0,
+                            declined=answer.declined if answer else outcome.status == ABSTAINED)
+            _print_outcome(outcome, evidence)
+            if outcome.error is not None:
+                # As v1 failed: recorded as a failure, and the command exits with it.
+                print(f"  the run is saved: go on with `verbatim ask --resume {thread}`", file=sys.stderr)
+                raise outcome.error
+
+
+def _print_outcome(outcome: Any, evidence: Any) -> None:
+    """A result as `ask` shows it: its mark if not complete (I2), the answer, its
+    references and what it rests on, as v1 shows them, which agents made the
+    calls, and what the run cost, from its ledger (I5)."""
+    mark = marking(outcome.status)
+    if mark:
+        print(f"[{mark}] {outcome.reason}".rstrip())
+    answer = outcome.answer
+    if answer is not None:
+        print(answer.text)
+        if answer.citations:
+            print("\nReferences")
+            print(render_bibliography(answer.citations))
+    if outcome.status != ERROR:
+        for line in evidence.lines(answered=answer is not None):
+            print(f"  {line}")
+    subject, closeness = outcome.state.get("subject"), outcome.state.get("closeness")
+    if subject and closeness is not None and closeness < config.SUBJECT_WARN_BELOW:
+        print(f"\n  ! these passages are about: {subject}")
+        print(f"    which may not be what you asked ({closeness:.2f} similarity)")
+    if answer is not None:
+        for item in answer.rejected:
+            print(f"\n! rejected citation ({item.reason}): {item.quoted_text[:80]!r}")
+        _flag_quotations(answer)
+    print(f"\n  the team: {_team(outcome.ledger)}")
+    print(f"  {_spent_footer(spent(outcome.ledger))}")
+
+
+def _team(ledger: Sequence[Step]) -> str:
+    """Which agents made the model calls, in order, a run of calls by one agent once."""
+    names = [step.name for step in ledger if step.kind == "model"]
+    runs = [(name, len(list(group))) for name, group in itertools.groupby(names)]
+    return ", ".join(name if count == 1 else f"{name} ({count} calls)" for name, count in runs) or "no model call"
+
+
+def _spent_footer(cost: Cost) -> str:
+    """What a run cost, from its ledger: the footer v1's clients' counters print."""
+    return (f"{cost.calls} model call{'s' if cost.calls != 1 else ''}, {cost.tokens_in:,} tokens in, "
+            f"{cost.tokens_out:,} out, {cost.seconds:.1f}s in the model")
 
 
 def _usage_footer(*clients: object) -> str:

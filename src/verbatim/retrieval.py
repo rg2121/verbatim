@@ -36,6 +36,27 @@ def comparison_shaped(question: str) -> bool:
     return COMPARISON_SHAPE.search(question) is not None
 
 
+# Questions about what is new, which passage similarity cannot answer and a tool
+# that lists papers by date can.
+RECENCY = re.compile(
+    r"\b(?:latest|newest|most recent|recently|this (?:week|month|year)|last (?:week|month|year))\b",
+    re.IGNORECASE,
+)
+
+
+def question_shape(question: str) -> str:
+    """A question's shape by v1's rule: recency, comparison, definitional or open.
+    Deterministic, like the retrieval gates. v1's ladder chose its strategies by
+    it; v2's Lead reads it as a hint."""
+    if RECENCY.search(question):
+        return "recency"
+    if comparison_shaped(question):
+        return "comparison"
+    if definitional_subject(question) is not None:
+        return "definitional"
+    return "open"
+
+
 # How much wider to search when a paper filter will discard results afterwards.
 FILTER_OVERFETCH = 8
 # Older versions a newer one replaces are discarded the same way. At worst they

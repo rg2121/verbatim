@@ -138,3 +138,23 @@ def test_the_closing_line_asks_for_passages_only_to_change_the_writers() -> None
         "Start your reply with one decision line: NEXT:, INSPECT:, FINAL: or ABSTAIN:. Below a NEXT "
         "line, on lines of their own: BRIEF: for a researcher, CLAIM: for a skeptic, and PASSAGES: only "
         "to give the writer other passages than its default.")
+
+
+def test_the_lead_reads_what_the_asker_asked_of_it() -> None:
+    shown = view(instructions=("Split the question into its parts.", "Read one paper only."))
+    assert shown.splitlines()[1:3] == ["ASKED OF YOU: Split the question into its parts.",
+                                       "ASKED OF YOU: Read one paper only."]
+
+
+@pytest.mark.parametrize(("shape", "says"), [
+    ("recency", "asks what is new: the catalogue (list_papers) answers that better than passages"),
+    ("comparison", "compares things: each side may need a search of its own"),
+    ("definitional", "asks what something is: the paper it is named after may define it"),
+])
+def test_the_lead_reads_the_questions_shape_by_v1s_rule_as_a_hint(shape: str, says: str) -> None:
+    assert f"By v1's rule the question {says}." in view(shape=shape)
+    assert "By v1's rule" not in view(shape="open") and "By v1's rule" not in view()
+
+
+def test_one_passage_not_shown_is_one() -> None:
+    assert "1 more passage, found lower in the searches that found these, is not shown." in view(hidden=1)

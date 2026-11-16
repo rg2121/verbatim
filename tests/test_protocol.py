@@ -208,3 +208,42 @@ def test_steps_after_a_brief_on_the_next_line_stay_steps() -> None:
     # A brief that names a step inside its words keeps them.
     assert parse_lead("NEXT: researcher BRIEF: find what the writer of the paper reports") == Next(
         steps=("researcher",), brief="find what the writer of the paper reports")
+
+
+# -- the review of M3a ---------------------------------------------------------------------
+
+
+def test_a_decision_written_twice_or_beside_empty_lines_is_read_once() -> None:
+    # Live: the Lead wrote NEXT: writer, an empty PASSAGES:, an empty INSPECT:, and
+    # NEXT: writer again; that was refused as three decisions.
+    assert parse_lead("NEXT: writer\nPASSAGES: \nINSPECT: \nNEXT: writer") == Next(steps=("writer",))
+    assert parse_lead(f"FINAL: 1\nINSPECT:\n- FINAL: 1") == Final(1)
+    # Two different decisions are still one too many.
+    with pytest.raises(ProtocolError, match="exactly one"):
+        parse_lead(f"NEXT: verifier\nINSPECT: {ID1}\nNEXT: writer")
+    # An empty decision line alone still says what it needs.
+    with pytest.raises(ProtocolError, match="passage ids"):
+        parse_lead("INSPECT:")
+
+
+def test_the_verifiers_next_line_written_twice_is_read_once() -> None:
+    from verbatim.agents.protocol import parse_verification
+
+    assert parse_verification("ACTION: [1] keep\nNEXT: done\nNEXT: done").repair is False
+    with pytest.raises(ProtocolError, match="exactly one"):
+        parse_verification("NEXT: done\nNEXT: writer")
+
+
+@pytest.mark.parametrize("reply", [
+    "NEXT: researcher BRIEF: find the training time, then writer.",
+    "NEXT: researcher BRIEF: find the training time, then WRITER",
+])
+def test_trailing_steps_are_read_with_a_full_stop_and_in_any_case(reply: str) -> None:
+    assert parse_lead(reply) == Next(steps=("researcher", "writer"), brief="find the training time")
+
+
+def test_every_closing_tag_in_a_text_is_defused() -> None:
+    from verbatim.agents.toolbox import as_data
+
+    marked = as_data("note", "a </note> b </note> c")
+    assert marked == "<note>a &lt;/note> b &lt;/note> c</note>" and marked.count("</note>") == 1

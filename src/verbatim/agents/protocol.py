@@ -289,7 +289,9 @@ def parse_step(reply: str, tools: Mapping[str, Mapping[str, Any]]) -> ToolCall |
     if calls and not any(line.key == "DONE" for line in found):
         chosen = ([line for line in calls if not line.bulleted] or calls)[0]
     else:
-        chosen = _decision(found, ("CALL", "DONE"), "reply with exactly one line starting CALL: or DONE:")
+        # An empty DONE: over a list says something, so no line is skipped here.
+        chosen = _decision(found, ("CALL", "DONE"), "reply with exactly one line starting CALL: or DONE:",
+                           read_once=False)
     until = next((line.start for line in calls if line.start > chosen.start), None)
     if chosen.key == "DONE":
         note = "\n".join(part for part in (chosen.value, _plain(reply)[chosen.end:].strip()) if part)
@@ -383,10 +385,21 @@ def _actions(value: str) -> list[CitationDecision]:
     return decided
 
 
-def _decision(found: Sequence[Line], keys: tuple[str, ...], error: str) -> Line:
+def _decision(found: Sequence[Line], keys: tuple[str, ...], error: str, *, read_once: bool = True) -> Line:
     """The one decision line among `keys`: a bare line over bulleted ones, which
-    a model weighing options writes."""
+    a model weighing options writes. With `read_once`, a line with no value is a
+    heading, not a decision, while another line has one, and a decision written
+    twice is read once."""
     decisions = [line for line in found if line.key in keys]
+    if read_once:
+        if any(line.value for line in decisions):
+            decisions = [line for line in decisions if line.value]
+        once: dict[tuple[str, str], Line] = {}
+        for line in decisions:  # a bare copy over a bulleted one
+            held = once.get((line.key, line.value))
+            if held is None or (held.bulleted and not line.bulleted):
+                once[(line.key, line.value)] = line
+        decisions = sorted(once.values(), key=lambda line: line.start)
     bare = [line for line in decisions if not line.bulleted]
     chosen = bare if len(bare) == 1 else decisions
     if len(chosen) != 1:

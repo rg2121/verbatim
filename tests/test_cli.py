@@ -41,31 +41,6 @@ def test_allowing_the_cloud_without_a_model_is_refused_rather_than_ignored(monke
         run()
 
 
-def test_ask_shows_quoted_phrases_the_check_changed(tmp_path, monkeypatch, capsys) -> None:
-    import verbatim.cli as cli
-    from verbatim.answers import Answer
-    from verbatim.quotations import QuotationProblem
-
-    answer = Answer(
-        question="q", text="Flux threads every ring it meets [1].", citations=[], rejected=[],
-        quotation_problems=[
-            QuotationProblem(quote="threads every ring it meets", marker=1, found_in=None),
-            QuotationProblem(quote="decohere quickly at higher temperatures", marker=1, found_in=2),
-        ],
-    )
-    monkeypatch.setattr(cli, "FastEmbedEmbedder", lambda **options: object())
-    monkeypatch.setattr(cli, "RoleCompletion", lambda *args, **options: object())
-    monkeypatch.setattr(cli, "hybrid_search", lambda *args, **options: [])
-    monkeypatch.setattr(cli, "answer_from_matches", lambda *args, **options: answer)
-    monkeypatch.setattr("sys.argv", ["verbatim", "ask", "q", "--state", str(tmp_path / "corpus.db")])
-
-    run()
-
-    printed = capsys.readouterr().out
-    assert "! not word for word in a cited passage, so shown without quotation marks: 'threads every ring it meets'" in printed
-    assert "! quoted from [2], not [1]: 'decohere quickly at higher temperatures'" in printed
-
-
 def test_a_blank_paper_in_graph_is_an_error_not_a_traceback(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr("sys.argv", ["verbatim", "graph", "  ", "--state", str(tmp_path / "corpus.db")])
 
@@ -110,30 +85,6 @@ def test_usage_totals_across_calls() -> None:
     assert usage.seconds == pytest.approx(1.0)
 
 
-@pytest.mark.parametrize(
-    "flag, expected",
-    [
-        ("--tools", "the agent is the last rung of the ladder"),
-        ("--use-compare", "the shape router chooses the strategy"),
-        ("--plan", "the ladder answers one question"),
-    ],
-)
-def test_deep_refuses_the_flags_it_would_otherwise_ignore(
-    monkeypatch, flag: str, expected: str
-) -> None:
-    """--deep chooses its own retrieval, so it refuses flags it would ignore."""
-    monkeypatch.setattr(
-        "sys.argv", ["verbatim", "ask", "what is Adam?", "--deep", flag]
-    )
-
-    with pytest.raises(SystemExit) as raised:
-        run()
-
-    assert expected in str(raised.value)
-    # Refused before anything expensive is built: no model, no corpus, no ONNX.
-    assert "Drop one of the two." in str(raised.value)
-
-
 def test_eval_accepts_several_key_files(monkeypatch, tmp_path) -> None:
     """The frozen key is two files now, and must be scorable as one."""
     import sys
@@ -172,35 +123,6 @@ def test_breadth_authoring_refuses_to_overwrite_a_frozen_key(monkeypatch, tmp_pa
         run()
 
     assert "already exists" in str(raised.value)
-
-
-@pytest.mark.parametrize(
-    "mode, flags",
-    [
-        ("--deep", ["--arxiv-id", "2608.11111v1"]),
-        ("--deep", ["--include-references"]),
-        ("--deep", ["--no-graph"]),
-        ("--deep", ["--no-rerank"]),
-        ("--tools", ["--arxiv-id", "2608.11111v1"]),
-        ("--tools", ["--no-graph"]),
-        ("--tools", ["--no-rerank"]),
-        ("--tools", ["--use-compare"]),
-        ("--tools", ["--plan"]),
-        ("--tools", ["--passages", "3"]),
-        ("--tools", ["--no-subject-check"]),
-    ],
-)
-def test_a_routed_ask_refuses_retrieval_flags_it_would_drop(
-    monkeypatch, mode: str, flags: list[str]
-) -> None:
-    """The ladder and the tool-choosing model pick their own retrieval."""
-    monkeypatch.setattr("sys.argv", ["verbatim", "ask", "what is Adam?", mode, *flags])
-
-    with pytest.raises(SystemExit) as raised:
-        run()
-
-    assert f"has no effect with {mode}" in str(raised.value)
-    assert flags[0] in str(raised.value)
 
 
 def test_chunk_reports_the_passages_it_actually_wrote(monkeypatch, capsys, tmp_path) -> None:
@@ -657,34 +579,6 @@ def test_search_reranks_as_the_default_does_unless_told_otherwise(
     assert searched["rerank_when_legs_disagree"] and searched["rerank_skips_definitions"]
 
 
-@pytest.mark.parametrize(("flags", "chosen"), [([], "colbert"), (["--no-rerank"], None)])
-def test_ask_searches_as_every_front_end_does(tmp_path, monkeypatch, flags, chosen) -> None:
-    import verbatim.cli as cli
-    from verbatim.reranking import shared_reranker
-
-    class Answering(Exception):
-        pass
-
-    def answer(*args, **options):
-        raise Answering
-
-    searched: dict = {}
-    monkeypatch.setattr(cli.config, "RERANKER", "colbert")
-    monkeypatch.setattr(cli, "FastEmbedEmbedder", lambda **options: object())
-    monkeypatch.setattr(cli, "RoleCompletion", lambda *args, **options: object())
-    monkeypatch.setattr(cli, "hybrid_search", lambda *args, **options: searched.update(options) or [])
-    monkeypatch.setattr(cli, "answer_from_matches", answer)
-    monkeypatch.setattr("sys.argv", [
-        "verbatim", "ask", "how do transmons decohere?", "--state", str(tmp_path / "corpus.db"), *flags,
-    ])
-
-    with pytest.raises(Answering):
-        run()
-
-    assert searched["reranker"] is (shared_reranker(chosen) if chosen else None)
-    assert searched["use_graph"] and searched["rerank_skips_definitions"]
-
-
 def test_the_retrieval_gate_scores_the_shipped_default(tmp_path, monkeypatch, capsys) -> None:
     """The default reranks, so the floor CI enforces must be measured reranked too."""
     import json
@@ -721,65 +615,3 @@ def test_the_retrieval_gate_scores_the_shipped_default(tmp_path, monkeypatch, ca
     run()
 
     assert "gate: hybrid+graph+rerank scored mrr 1.000" in capsys.readouterr().out
-
-
-def test_a_planned_ask_searches_each_part_as_plain_ask_does(tmp_path, monkeypatch) -> None:
-    import verbatim.cli as cli
-    from verbatim.reranking import shared_reranker
-
-    class Researching(Exception):
-        pass
-
-    searched: dict = {}
-
-    def research(*args, **options):
-        searched.update(options)
-        raise Researching
-
-    monkeypatch.setattr(cli.config, "RERANKER", "colbert")
-    monkeypatch.setattr(cli, "FastEmbedEmbedder", lambda **options: object())
-    monkeypatch.setattr(cli, "RoleCompletion", lambda *args, **options: object())
-    monkeypatch.setattr(cli, "research", research)
-    monkeypatch.setattr("sys.argv", [
-        "verbatim", "ask", "compare transmons and fluxoniums", "--plan",
-        "--state", str(tmp_path / "corpus.db"),
-    ])
-
-    with pytest.raises(Researching):
-        run()
-
-    assert searched["reranker"] is shared_reranker("colbert")
-    assert searched["use_graph"] and searched["rerank_skips_definitions"]
-
-
-def test_ask_answers_with_the_role_models_filled_in_from_its_flag(tmp_path, monkeypatch) -> None:
-    """--llm stands in for every role that names no model of its own."""
-    import verbatim.cli as cli
-
-    class Answering(Exception):
-        pass
-
-    class Roles:
-        def __init__(self, model=None, **options):
-            self.general = model
-
-    used: dict = {}
-
-    def answer(corpus, completion, question, matches):
-        used["completion"] = completion
-        raise Answering
-
-    monkeypatch.setattr(cli, "RoleCompletion", Roles)
-    monkeypatch.setattr(cli, "FastEmbedEmbedder", lambda **options: object())
-    monkeypatch.setattr(cli, "hybrid_search", lambda *args, **options: [])
-    monkeypatch.setattr(cli, "answer_from_matches", answer)
-    monkeypatch.setattr("sys.argv", [
-        "verbatim", "ask", "how do transmons decohere?", "--llm", "from-flag",
-        "--state", str(tmp_path / "corpus.db"),
-    ])
-
-    with pytest.raises(Answering):
-        run()
-
-    assert isinstance(used["completion"], Roles)
-    assert used["completion"].general == "from-flag"

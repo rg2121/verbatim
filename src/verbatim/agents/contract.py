@@ -246,6 +246,7 @@ def legal_verdicts(*, refutation_verified: bool, queries: int, papers: int) -> t
 # -- the Lead's actions -----------------------------------------------------------------
 
 RESEARCH_STEPS = ("researcher", "skeptic")
+RESEARCH_MIN = 2  # model calls a research step needs: a search, and its report
 LEAD_STEPS = (*RESEARCH_STEPS, "writer", "verifier")
 MAX_QUEUE = 4
 MAX_INSPECT = 4
@@ -253,17 +254,25 @@ MAX_INSPECT = 4
 
 def lead_action_refused(action: Next | Inspect | Final | Abstain, *, board: Collection[str],
                         attempts: Sequence[Attempt], steps: Sequence[str] = LEAD_STEPS,
-                        attempts_left: int | None = None) -> str | None:
+                        attempts_left: int | None = None, research_calls: int | None = None) -> str | None:
     """Why the Lead may not take `action` now, or None if it may. `board` holds the
     ids of the passages found so far, `attempts` what has been written, `steps`
-    the agents this run's Lead can send work to, and `attempts_left` the writer
-    attempts the budget still allows (None: no limit). Abstaining is always legal."""
+    the agents this run's Lead can send work to, `attempts_left` the writer
+    attempts the budget still allows, and `research_calls` the model calls
+    research could spend (None: no limit). Abstaining is always legal."""
     if isinstance(action, Next):
         writers = action.steps.count("writer")
         if attempts_left is not None and writers > attempts_left:
             return ("no writer attempts are left: return an attempt with FINAL, or ABSTAIN"
                     if attempts_left == 0 else
                     f"only {attempts_left} writer attempt{'s' * (attempts_left != 1)} left")
+        research = sum(step in RESEARCH_STEPS for step in action.steps)
+        if research and research_calls is not None and research_calls < RESEARCH_MIN:
+            return ("no model calls are left for research: the rest are kept for a writer step and "
+                    "your last decision. Write, or return an attempt with FINAL, or ABSTAIN")
+        if research and research_calls is not None and research_calls < RESEARCH_MIN * research:
+            return (f"{research_calls} model calls are left for research, and each research step "
+                    f"needs {RESEARCH_MIN}: queue fewer research steps")
         return _queue_refused(action, board, attempts, steps)
     if isinstance(action, Inspect):
         if not 0 < len(action.ids) <= MAX_INSPECT:

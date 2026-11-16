@@ -44,6 +44,9 @@ CLAIM: the method outperforms its baselines on every benchmark
 
 FINAL: 1
 
+Each step costs model calls: the writer and the verifier one each, a researcher or skeptic up
+to five. LIMITS say how many are left, and how many of them research may use.
+
 When an attempt may be returned, the check found nothing to fix in it, and it answers the
 question, return it with FINAL: research, a skeptic or another draft after that costs time and
 rarely changes what you return. When the passages on the board are about another subject and

@@ -26,14 +26,14 @@ are counted whoever decides them.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, TypedDict
 
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
-from langgraph.types import Command
+from langgraph.types import Command, StateSnapshot
 
 from verbatim import tools
 from verbatim.agents import toolbox
@@ -56,11 +56,14 @@ from verbatim.agents.contract import (
     ERROR,
     PROTOCOL_FAILURE,
     LEAD_STEPS,
+    RESEARCH_MIN,
+    RESEARCH_STEPS,
+    TERMINAL_STATES,
     first_by_rank,
     lead_action_refused,
     tally,
 )
-from verbatim.agents.lead import AgentPolicy, LeadPolicy, lead_view
+from verbatim.agents.lead import AgentPolicy, LeadFacts, LeadPolicy, lead_view
 from verbatim.agents.react import PROTOCOL, AgentSpec, build_agent
 from verbatim.agents.roster import RESEARCHER, SKEPTIC
 from verbatim.agents.runtime import (
@@ -71,6 +74,7 @@ from verbatim.agents.runtime import (
     refuse_used_thread,
     require_checkpointable,
     shares,
+    time_used,
 )
 from verbatim.agents.scoped import ScopedCorpus
 from verbatim.agents.state import (
@@ -89,17 +93,21 @@ from verbatim.agents.state import (
     keyed_append,
     ledger_append,
     merge_evidence,
+    spent,
 )
 from verbatim.answers import Answer, subject_check
 from verbatim.contracts import Budget
 from verbatim.corpus import ChunkMatch
 from verbatim.reflection import passage_texts
+from verbatim.retrieval import default_search_options, question_shape
 
 STEPS = LEAD_STEPS  # researcher, skeptic, writer, verifier
 MAX_LEAD_TURNS = 12  # a step cap: past it the run ends budget_exhausted
 RECURSION_LIMIT = 200  # LangGraph's own, set past anything MAX_LEAD_TURNS allows
 WRITER_PASSAGES = 12  # v1's team writes its answer from at most 12 passages (team.write_final)
 BOARD_OTHERS = 12  # passages the Lead reads beyond the writer's and those cited: about 120 tokens each
+RESEARCH_KEEPS = 3  # calls research leaves for an answer after it: a Lead turn, the Writer, a Lead turn
+SEND_BACK_CALLS = 2  # what a send-back needs after the Verifier: the repair and the Lead's turn
 DECISION = "decision"  # the kind of ledger step a Lead's decision is
 KNOWN_PAPERS = 10  # papers named in what a researcher is told is on the board
 
@@ -109,8 +117,10 @@ class Deps:
     """A run's context, never checkpointed: whoever resumes a run supplies it.
     `model` serves every role (RoleCompletion): complete and revise write,
     judge describes, for_role names the other roles' clients. `search` is the
-    opening search's options, as v1's CLI sets them. `sink` is the run's log of
-    ledger steps, which graphs.run gives each run."""
+    opening search's options, as v1's CLI sets them, and `retrieval` how every
+    agent's search ranks (default_search_options when None). `steps` are the
+    agents the Lead may queue, and `instructions` what the asker asked of it.
+    `sink` is the run's log of ledger steps, which graphs.run gives each run."""
 
     scope: ScopedCorpus
     embedder: Any
@@ -120,7 +130,47 @@ class Deps:
     budget: Budget = field(default_factory=Budget)
     deadline: Deadline = field(default_factory=Deadline)
     policy: LeadPolicy = field(default_factory=AgentPolicy)
+    retrieval: dict[str, Any] | None = None
+    steps: tuple[str, ...] = LEAD_STEPS
+    instructions: tuple[str, ...] = ()
     sink: list[Step] | None = None
+
+
+# How v1's ask flags map to a run (plan: "How v1 flags map to v2"). The budgets
+# are the M3 pilot's to check: calls and latency within 3x v1's, and budget_exhausted
+# in at most 5% of runs.
+ASK_BUDGET = Budget(max_calls=12, max_attempts=3)  # the team on a small budget
+DEEP_BUDGET = Budget(max_calls=30, max_attempts=6)  # ask --deep
+PLAN_INSTRUCTION = ("Split the question into its parts, and research each part (a researcher "
+                    "step with a BRIEF of its own) before the writer writes.")  # ask --plan
+TOOLS_INSTRUCTION = ("The catalogue may answer this better than passages: a researcher can list "
+                     "recent papers (list_papers) or look a named paper up (get_paper).")  # ask --tools
+ONE_PAPER_INSTRUCTION = ("Answer from paper {arxiv_id} alone: every passage on the board is from it, "
+                         "and there is no research step.")  # ask --arxiv-id
+
+
+def ask_deps(settings: Mapping[str, Any], scope: ScopedCorpus, embedder: Any, model: Any) -> Deps:
+    """A run's context from how it was asked: ask's flags as plain values (the
+    CLI's settings, which a stopped run keeps, so a resumed run is rebuilt the
+    same). The retrieval flags rank every search, the opening and the agents';
+    a run kept to one paper does no research, which would leave it."""
+    ranking = {**default_search_options(), "use_graph": settings["use_graph"],
+               "use_compare": settings["use_compare"]}
+    if settings["no_rerank"]:
+        ranking["reranker"] = None
+    one_paper = settings.get("arxiv_id")
+    instructions = [*([PLAN_INSTRUCTION] if settings["plan"] else []),
+                    *([TOOLS_INSTRUCTION] if settings["tools"] else []),
+                    *([ONE_PAPER_INSTRUCTION.format(arxiv_id=one_paper)] if one_paper else [])]
+    return Deps(scope=scope, embedder=embedder, model=model,
+                search={"limit": settings["passages"], "arxiv_id": one_paper,
+                        "max_per_paper": settings["max_per_paper"],
+                        "include_references": settings["include_references"], **ranking},
+                retrieval={**ranking, "include_references": settings["include_references"]},
+                subject_check=not settings["no_subject_check"],
+                budget=DEEP_BUDGET if settings["deep"] else ASK_BUDGET,
+                steps=("writer", "verifier") if one_paper else LEAD_STEPS,
+                instructions=tuple(instructions))
 
 
 class AskState(TypedDict, total=False):
@@ -144,6 +194,7 @@ class AskState(TypedDict, total=False):
     returned: int | None
     result: Answer | None
     shown: Tally | None
+    settings: dict[str, Any]  # how the run was asked, plain values, so it can be resumed
 
 
 def _meter(deps: Deps, client: Any, ledger: Sequence[Step], name: str) -> Metered:
@@ -213,6 +264,30 @@ def _attempts_left(deps: Deps, drafts: Sequence[Draft]) -> int | None:
     return None if limit is None else max(limit - len(drafts), 0)
 
 
+def _calls_left(deps: Deps, steps: Sequence[Step]) -> int | None:
+    """The model calls the run's budget has left after `steps`; None: no limit."""
+    limit = deps.budget.max_calls
+    return None if limit is None else max(limit - spent(steps).calls, 0)
+
+
+def _research_calls(deps: Deps, steps: Sequence[Step], after: int = 0) -> int | None:
+    """What research could spend once `after` more calls are made: what is left
+    less RESEARCH_KEEPS."""
+    calls = _calls_left(deps, steps)
+    return None if calls is None else max(calls - after - RESEARCH_KEEPS, 0)
+
+
+def _out_of(deps: Deps, steps: Sequence[Step], stop: OutOfBudget) -> str:
+    """Why the budget ended the run, in the run's terms; a step's own share
+    would read "0 of 0 calls spent". The deadline says so in its own words."""
+    used, budget = spent(steps), deps.budget
+    if budget.max_calls is not None and used.calls >= budget.max_calls:
+        return f"the run's {budget.max_calls} model calls are spent"
+    if budget.max_tokens is not None and used.tokens >= budget.max_tokens:
+        return f"the run's {budget.max_tokens:,} tokens are spent"
+    return str(stop)
+
+
 # -- nodes ------------------------------------------------------------------------------
 
 
@@ -232,7 +307,8 @@ def opening(state: AskState, runtime: Runtime[Deps]) -> Command:
         try:
             subject, closeness = subject_check(meter, deps.embedder, question, matches)
         except OutOfBudget as stop:
-            return _finish(BUDGET_EXHAUSTED, {**update, "ledger": meter.steps}, str(stop))
+            return _finish(BUDGET_EXHAUSTED, {**update, "ledger": meter.steps},
+                           _out_of(deps, [*state.get("ledger", []), *meter.steps], stop))
         update["ledger"] = meter.steps
         if subject:
             update.update(subject=subject, closeness=closeness)
@@ -251,21 +327,30 @@ def lead(state: AskState, runtime: Runtime[Deps]) -> Command:
     default = writer_default(state.get("opening", []), board)
     citations = state.get("citations", [])
     listed = board_shown(board, default, {record.chunk_id for record in citations})
+    research = _research_calls(deps, ledger, after=1) if set(deps.steps) & set(RESEARCH_STEPS) else None
+    # Research the budget cannot run is not on offer; the contract says why, if asked for.
+    offered = (deps.steps if research is None or research >= RESEARCH_MIN
+               else tuple(step for step in deps.steps if step not in RESEARCH_STEPS))
     meter = _meter(deps, deps.model.for_role("lead"), ledger, "lead")
     view = lead_view(
         state["question"], subject=state.get("subject"), closeness=state.get("closeness"),
         board=_board_rows(deps.scope, board, listed), drafts=drafts, records=citations,
         inspected=toolbox.inspect(deps.scope, state.get("inspected", [])),
-        notes=state.get("notes", []), limits=_limits(meter, deps.deadline, left), steps=STEPS,
+        notes=state.get("notes", []), steps=offered, limits=_limits(meter, deps.deadline, left, research),
         writer_default=len(default), hidden=len(board) - len(listed),
-        answers={draft.number: _shown(deps.scope, draft, citations).text for draft in drafts})
+        answers={draft.number: _shown(deps.scope, draft, citations).text for draft in drafts},
+        instructions=deps.instructions, shape=question_shape(state["question"]),
+        last_call=_calls_left(deps, ledger) == 1 and bool(drafts))
     ids = {evidence.chunk_id for evidence in board}
     attempts = [draft.attempt for draft in drafts]
+    facts = LeadFacts(question=state["question"], board=tuple(board_order(board)), writer_default=default,
+                      attempts=tuple(attempts), subject=state.get("subject"), closeness=state.get("closeness"))
     try:
-        action = deps.policy.decide(view, lambda action: lead_action_refused(
-            action, board=ids, attempts=attempts, steps=STEPS, attempts_left=left), meter.complete_text)
+        action = deps.policy.decide(view, facts, lambda action: lead_action_refused(
+            action, board=ids, attempts=attempts, steps=deps.steps, attempts_left=left,
+            research_calls=_research_calls(deps, [*ledger, *meter.steps])), meter.complete_text)
     except OutOfBudget as stop:
-        return _finish(BUDGET_EXHAUSTED, {"ledger": meter.steps}, str(stop))
+        return _finish(BUDGET_EXHAUSTED, {"ledger": meter.steps}, _out_of(deps, [*ledger, *meter.steps], stop))
     decided = Step(key=(*meter.at, len(meter.steps)), kind=DECISION, name="lead")
     _log(deps, decided)
     update: dict[str, Any] = {"ledger": [*meter.steps, decided]}
@@ -303,7 +388,8 @@ def writer(state: AskState, runtime: Runtime[Deps]) -> Command:
     try:
         payload = write(meter, brief, matches, repaired)
     except OutOfBudget as stop:
-        return _finish(BUDGET_EXHAUSTED, {"ledger": meter.steps}, str(stop))
+        return _finish(BUDGET_EXHAUSTED, {"ledger": meter.steps},
+                       _out_of(deps, [*state.get("ledger", []), *meter.steps], stop))
     update: dict[str, Any] = {"ledger": meter.steps, "queue": queue, "repair": None, "passages": []}
     if payload is None:  # a problem: back to the Lead, whatever was queued
         note = Note(at=(*meter.at, 0), agent="writer",
@@ -314,7 +400,10 @@ def writer(state: AskState, runtime: Runtime[Deps]) -> Command:
     checked = check(number, brief, payload, matches, papers)
     update.update(drafts=[checked.draft], citations=list(checked.records))
     get_stream_writer()({"event": "drafted", "attempt": number})
-    can_repair = limit is None or number < limit  # a send-back needs an attempt left
+    # The Verifier follows where a repair could: an attempt left, and the calls for
+    # it, the repair and the Lead's turn after.
+    calls = _calls_left(deps, [*state.get("ledger", []), *meter.steps])
+    can_repair = (limit is None or number < limit) and (calls is None or calls >= SEND_BACK_CALLS + 1)
     if brief.mode == WRITE_MODE and needs_verifier(checked.draft) and can_repair and queue[:1] != ["verifier"]:
         queue = ["verifier", *queue]
         update["queue"] = queue
@@ -328,12 +417,20 @@ def verifier(state: AskState, runtime: Runtime[Deps]) -> Command:
     records = [record for record in state.get("citations", []) if record.attempt == latest.number]
     matches = passages_for(deps.scope, latest.brief.passage_ids)
     texts = passage_texts(matches)
-    can_repair = _attempts_left(deps, state["drafts"]) != 0
+    calls = _calls_left(deps, state.get("ledger", []))
+    attempt_left = _attempts_left(deps, state["drafts"]) != 0
     meter = _meter(deps, deps.model.for_role("verifier"), state.get("ledger", []), "verifier")
+
+    def repair_fits() -> bool:
+        """After the reply being read (or the first, to come), the calls for a repair
+        and the Lead's turn after it; a reply sent back spends one of them."""
+        return attempt_left and (calls is None or calls - max(len(meter.steps), 1) >= SEND_BACK_CALLS)
+
     try:
-        verification, _ = verify(meter.complete_text, latest, records, texts, can_repair=can_repair)
+        verification, _ = verify(meter.complete_text, latest, records, texts, can_repair=repair_fits)
     except OutOfBudget as stop:
-        return _finish(BUDGET_EXHAUSTED, {"ledger": meter.steps}, str(stop))
+        return _finish(BUDGET_EXHAUSTED, {"ledger": meter.steps},
+                       _out_of(deps, [*state.get("ledger", []), *meter.steps], stop))
     update: dict[str, Any] = {"ledger": meter.steps, "queue": queue}
     if verification is None:
         note = Note(at=(*meter.at, 0), agent="verifier", text="its replies could not be used, twice")
@@ -357,10 +454,11 @@ def verifier(state: AskState, runtime: Runtime[Deps]) -> Command:
 def researching(spec: AgentSpec) -> Any:
     """The node that runs one ReAct agent's subgraph on its own state, with its
     task from the Lead (spec.brief_from) and a summary of what the board holds:
-    what it finds goes on the board, and its last word to the Lead as a note. An
-    agent that met its limits says so in that note: whether the run can go on is
-    the next metered call's to say. One whose replies could not be used hands the
-    run back to the Lead."""
+    what it finds goes on the board, and its last word to the Lead as a note. It
+    may spend what the run has left less RESEARCH_KEEPS calls, so an answer can
+    still be written after it. An agent that met its limits says so in that note:
+    whether the run can go on is the next metered call's to say. One whose
+    replies could not be used hands the run back to the Lead."""
     agent = build_agent(spec)
 
     def node(state: AskState, runtime: Runtime[Deps]) -> Command:
@@ -368,9 +466,12 @@ def researching(spec: AgentSpec) -> Any:
         queue = list(state.get("queue", []))[1:]
         at = list(position())
         task = state.get(spec.brief_from) or state.get("brief", "")  # type: ignore[misc]
+        # Kept back: an answer's calls, and the calls each research step queued after it needs.
+        keep = RESEARCH_KEEPS + RESEARCH_MIN * sum(step in RESEARCH_STEPS for step in queue)
         out = agent.invoke({"question": state["question"], "brief": task,
                             "known": _known(state.get("board", [])), "at": at,
-                            "allowance": shares(deps.budget, state.get("ledger", []), 1)[0],
+                            "allowance": shares(deps.budget, state.get("ledger", []), 1,
+                                                keep_calls=keep)[0],
                             "turns": [], "board": [], "ledger": []})
         update: dict[str, Any] = {"board": out.get("board", []), "ledger": out.get("ledger", []),
                                   "queue": queue}
@@ -438,18 +539,20 @@ def _known(board: Sequence[Evidence]) -> str:
             f"paper{'s' * (len(papers) != 1)}: " + ", ".join(f"{paper} ({count})" for paper, count in named) + more)
 
 
-def _limits(meter: Metered, deadline: Deadline, attempts: int | None) -> str:
+def _limits(meter: Metered, deadline: Deadline, attempts: int | None, research: int | None = None) -> str:
     allowance = meter.allowance
     left = []
     if allowance.calls is not None:
-        left.append(f"{allowance.calls} model calls")
+        left.append(f"{allowance.calls} model calls left" + (
+            "" if research is None else f", {research} of them for research" if research >= RESEARCH_MIN
+            else ", too few for research"))
     if allowance.tokens is not None:
-        left.append(f"{allowance.tokens:,} tokens")
+        left.append(f"{allowance.tokens:,} tokens left")
     if deadline.at is not None:
-        left.append(f"{max(deadline.at - deadline.clock(), 0):.0f} seconds")
+        left.append(f"{max(deadline.at - deadline.clock(), 0):.0f} seconds left")
     if attempts is not None:
-        left.append(f"{attempts} writer attempt{'s' * (attempts != 1)}")
-    return ", ".join(left) + " left" if left else "none"
+        left.append(f"{attempts} writer attempt{'s' * (attempts != 1)} left")
+    return "; ".join(left) or "none"
 
 
 # -- the graph and its one entry point --------------------------------------------------
@@ -473,7 +576,9 @@ def build_ask(checkpointer: Any = None) -> Any:
 
 @dataclass(frozen=True)
 class Outcome:
-    """How a run ended (I2): its terminal state, what is shown, and why."""
+    """How a run ended (I2): its terminal state, what is shown, and why. `error`
+    is what failed a run that ended in `error`, for a front end to report as v1
+    reported a failure; it is never checkpointed."""
 
     status: str
     answer: Answer | None
@@ -482,28 +587,78 @@ class Outcome:
     tally: Tally | None
     ledger: tuple[Step, ...]
     state: dict[str, Any]
+    error: Exception | None = None
 
 
-def run(question: str, deps: Deps, *, saver: Any = None, thread_id: str = "ask") -> Outcome:
-    """Ask a question through the answer graph. A run with a checkpointer takes a
-    thread of its own. Its time limit is the budget's max_seconds, unless the
-    caller set a deadline. Any failure of the machinery ends it in `error`, with
-    every step it took in its ledger, the failed node's included (I5)."""
+def run(question: str | None, deps: Deps, *, saver: Any = None, thread_id: str = "ask",
+        settings: Mapping[str, Any] | None = None, resume: bool = False) -> Outcome:
+    """Ask a question through the answer graph; the one entry point.
+
+    A run with a checkpointer takes a thread of its own, and keeps `settings`
+    (plain values: how it was asked) with its state, since Deps are never saved:
+    whoever resumes it rebuilds them from those (saved_settings). With `resume`,
+    the unfinished run the thread holds goes on from its last checkpoint, with no
+    question. Its time limit is what the budget's max_seconds leaves after the
+    time it already used, unless the caller set a deadline. Once it ends in a
+    terminal state its checkpoints are deleted, since each holds the whole state;
+    a run stopped short keeps them. Any failure of the machinery ends it in
+    `error`, keeping its checkpoints, with every step it took in its ledger, the
+    failed node's included (I5)."""
     config: dict[str, Any] = {"configurable": {"thread_id": thread_id},
                               "recursion_limit": RECURSION_LIMIT}
     options: dict[str, Any] = {}
-    if saver is not None:  # LangGraph 1.2.11 fails on `durability` without a checkpointer
+    used = 0.0
+    inputs: dict[str, Any] | None = {"question": question, "settings": dict(settings or {})}
+    if resume:
+        if saver is None:
+            raise ValueError("only a run with a checkpoint file can be resumed")
+        if saver.get_tuple(config) is None:
+            raise ValueError(f"thread {thread_id!r} holds no run to resume")
+        used, inputs = time_used(saver, thread_id), None
+    elif saver is not None:
         refuse_used_thread(saver, config)
+    if saver is not None:  # LangGraph 1.2.11 fails on `durability` without a checkpointer
         options["durability"] = "sync"
     if deps.deadline.at is None and deps.budget.max_seconds is not None:
-        deps = replace(deps, deadline=Deadline.for_budget(deps.budget, clock=deps.deadline.clock))
+        deps = replace(deps, deadline=Deadline.for_budget(deps.budget, used, clock=deps.deadline.clock))
     sink: list[Step] = []
     deps = replace(deps, sink=sink)
+    graph = build_ask(saver)
     try:
-        state = build_ask(saver).invoke({"question": question}, config, context=deps, **options)
+        state = graph.invoke(inputs, config, context=deps, **options)
     except Exception as error:  # noqa: BLE001 - every failure ends in a terminal state
-        steps = {step.key: step for step in sink}  # a new thread: this process took every step
+        saved = _saved_steps(graph, config) if saver is not None else []
+        steps = {step.key: step for step in (*saved, *sink)}
         return Outcome(ERROR, None, None, f"{type(error).__name__}: {error}", None,
-                       tuple(steps[key] for key in sorted(steps)), {})
+                       tuple(steps[key] for key in sorted(steps)), {}, error)
+    if saver is not None and state.get("status") in TERMINAL_STATES:
+        saver.delete_thread(thread_id)
     return Outcome(state["status"], state.get("result"), state.get("returned"),
                    state.get("reason", ""), state.get("shown"), tuple(state.get("ledger", ())), state)
+
+
+def _saved_steps(graph: Any, config: dict[str, Any]) -> list[Step]:
+    """Every ledger step a run's checkpoints hold: the run's own, and those of an
+    agent stopped inside its node, which reach the run's ledger only when its node ends."""
+    snapshot = graph.get_state(config, subgraphs=True)
+    steps = list(snapshot.values.get("ledger", []))
+    for task in snapshot.tasks:
+        if isinstance(task.state, StateSnapshot):
+            steps.extend(task.state.values.get("ledger", []))
+    return steps
+
+
+def saved_settings(saver: Any, thread_id: str) -> tuple[str, dict[str, Any]] | None:
+    """The question an unfinished run was asked and its settings, or None if the
+    thread holds no run."""
+    values = build_ask(saver).get_state({"configurable": {"thread_id": thread_id}}).values
+    if "question" not in values:
+        return None
+    return values["question"], dict(values.get("settings") or {})
+
+
+def latest_thread(saver: Any) -> str | None:
+    """The thread of the run checkpointed last, or None: finished runs keep no
+    checkpoint, so this is the latest run stopped short."""
+    newest = next(iter(saver.list(None, limit=1)), None)
+    return None if newest is None else newest.config["configurable"]["thread_id"]

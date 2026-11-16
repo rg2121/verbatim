@@ -8,7 +8,7 @@ Lead, bounded so a look stays cheap.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from verbatim import tools
@@ -35,25 +35,31 @@ def as_data(tag: str, text: str, **attributes: Any) -> str:
     return f"<{tag}{marked}>{text.replace(f'</{tag}', f'&lt;/{tag}')}</{tag}>"
 
 
-def call(name: str, arguments: dict[str, Any], corpus: ScopedCorpus, embedder: Any) -> Any:
-    """Run one of v1's agent tools on what this run may read."""
+def call(name: str, arguments: dict[str, Any], corpus: ScopedCorpus, embedder: Any,
+         options: Mapping[str, Any] | None = None) -> Any:
+    """Run one of v1's agent tools on what this run may read. `options` are how
+    a search ranks in this run (the asker's flags), every front end's default
+    when None."""
     if name == "search_chunks":
         return search_chunks(corpus, embedder, str(arguments.get("query", "")),
                              limit=int(arguments.get("limit", 8)),
-                             arxiv_id=arguments.get("arxiv_id"))
+                             arxiv_id=arguments.get("arxiv_id"), options=options)
     return tools.call_tool(name, arguments, corpus, embedder)  # type: ignore[arg-type]
 
 
 def search_chunks(corpus: ScopedCorpus, embedder: Any, query: str, *, limit: int = 8,
-                  arxiv_id: str | None = None) -> list[dict[str, Any]]:
-    """tools.search_chunks, searching through the scope; test_scoped holds the two equal."""
+                  arxiv_id: str | None = None,
+                  options: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """tools.search_chunks, searching through the scope; test_scoped holds the two
+    equal. `options` override every front end's default search."""
     if not query.strip():
         raise ValueError("query is empty: pass the words to search for")
     bounded = tools.bounded_limit(limit)  # checked before the paper, as v1 checks them
     scope = (tools.held_version(corpus, arxiv_id)  # type: ignore[arg-type]
              if arxiv_id and str(arxiv_id).strip() else None)
     matches = corpus.search(embedder, query, limit=bounded, arxiv_id=scope,
-                            max_per_paper=3 if scope is None else None, **default_search_options())
+                            max_per_paper=3 if scope is None else None,
+                            **{**default_search_options(), **(options or {})})
     return tools.passage_rows(corpus, [match.chunk for match in matches])  # type: ignore[arg-type]
 
 

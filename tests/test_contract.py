@@ -332,3 +332,19 @@ def test_a_writer_step_needs_an_attempt_left_and_a_skeptic_its_claim() -> None:
     assert refused(Next(("skeptic",), claim="it is fast")) is None
     assert refused(Next(("skeptic",), brief="it is fast")) is None  # a brief serves as its claim
     assert "BRIEF" in refused(Next(("researcher",), claim="it is fast"))
+
+
+def test_research_needs_calls_of_its_own_to_be_queued() -> None:
+    # Live: research queued with no calls left for it handed back at once, four times over.
+    def refused(action: Next, research_calls=None) -> str | None:
+        return lead_action_refused(action, board=BOARD, attempts=[], research_calls=research_calls)
+
+    assert "no model calls are left for research" in refused(Next(("researcher",), brief="x"), 0)
+    assert "no model calls are left for research" in refused(Next(("writer", "skeptic"), claim="x"), 0)
+    # One call is a search with no report (review of M3a): a research step needs two.
+    assert "no model calls are left for research" in refused(Next(("researcher",), brief="x"), 1)
+    assert refused(Next(("researcher",), brief="x"), 2) is None
+    two = Next(("researcher", "skeptic"), brief="x", claim="y")
+    assert "each research step needs 2" in refused(two, 3) and refused(two, 4) is None
+    assert refused(Next(("researcher",), brief="x")) is None
+    assert refused(Next(("writer",)), 0) is None

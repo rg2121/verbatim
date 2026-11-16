@@ -4,7 +4,8 @@ The worker is a copy of the CLI's command paths, kept out of the CLI so v1 is no
 edited before it is pinned. A copy can drift, so each arm runs here beside the
 CLI on one scripted model and one fixture corpus, and both must make the same
 model calls in the same order and hand the same arguments to the same library
-functions.
+functions. On the v2 branch a command the team has taken over (ask, from M3) is
+compared at the pinned commit only, where the v1 arm runs.
 """
 
 from __future__ import annotations
@@ -181,22 +182,14 @@ def worker(corpus: CorpusStore, manifest=None) -> v1_arms.Worker:
     return v1_arms.Worker(corpus, llm=None, manifest=manifest or {})
 
 
-def test_ask_makes_the_calls_the_cli_makes_with_reflection_on(
-    corpus_path, monkeypatch, capsys
-) -> None:
-    import verbatim.cli as cli
+def test_ask_makes_v1s_plain_ask_calls_with_reflection_on(corpus_path, monkeypatch) -> None:
+    # On the v2 branch the CLI's ask answers through v2's team, so the worker is no
+    # longer compared with it here. That it makes the CLI's calls was shown at the
+    # pinned commit, where the v1 arm runs (this test there); here it still makes
+    # v1's plain-ask calls, reflection on.
     from verbatim import retrieval
 
-    # Shipped default; the suite turns it off, and the worker must not.
-    monkeypatch.setattr(config, "REFLECT", True)
-
-    via_cli = Log()
-    patch_clients(monkeypatch, via_cli, cli)
-    monkeypatch.setattr(cli, "hybrid_search",
-                        recording(via_cli, "hybrid_search", retrieval.hybrid_search))
-    run_cli(monkeypatch, ["ask", QUESTION, "--state", str(corpus_path)])
-    printed = capsys.readouterr().out
-
+    monkeypatch.setattr(config, "REFLECT", True)  # shipped default; the suite turns it off
     via_worker = Log()
     patch_clients(monkeypatch, via_worker, v1_arms)
     monkeypatch.setattr(v1_arms, "hybrid_search",
@@ -204,13 +197,8 @@ def test_ask_makes_the_calls_the_cli_makes_with_reflection_on(
     with CorpusStore(corpus_path) as corpus:
         result = worker(corpus).ask({"question": QUESTION})
 
-    assert via_worker.calls == via_cli.calls
-    assert [call[0] for call in via_cli.calls] == ["complete", "revise", "judge"]
-    assert via_worker.library == via_cli.library
-    assert Counter(via_worker.inits) == Counter(via_cli.inits)
-    assert result["answer"]["text"] in printed
-    # The repair was asked for; v1's keep rule decides whether it stands (here the
-    # draft stays: the repair's sentence is cited but its words are not the passage's).
+    assert [call[0] for call in via_worker.calls] == ["complete", "revise", "judge"]
+    assert [name for name, *_ in via_worker.library] == ["hybrid_search"]
     assert result["answer"]["citations"]
 
 

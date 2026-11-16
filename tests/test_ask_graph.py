@@ -27,7 +27,7 @@ from verbatim.agents.contract import (
 from verbatim.agents.graphs import Deps, run
 from verbatim.agents.runtime import checkpoints
 from verbatim.agents.scoped import ScopedCorpus
-from verbatim.agents.state import Inspect
+from verbatim.agents.state import Abstain, Inspect, Next
 from verbatim.answers import Usage, answer_from_matches
 from verbatim.contracts import Budget
 from verbatim.retrieval import default_search_options, hybrid_search
@@ -81,7 +81,7 @@ class Model:
         if not self.replies:
             raise AssertionError(f"the script ran out at a {kind} call")
         reply = self.replies.pop(0)
-        if isinstance(reply, Exception):
+        if isinstance(reply, BaseException):  # KeyboardInterrupt too, as Ctrl-C raises it
             raise reply
         return reply
 
@@ -274,16 +274,16 @@ def test_a_hidden_paper_never_reaches_the_lead_or_the_writer(store) -> None:
     assert all("2608.11111" not in user and "28.4 BLEU" not in user for _, _, user in model.calls)
 
 
-def test_a_run_saved_to_a_checkpoint_reads_back_as_it_ended(store, tmp_path: Path) -> None:
+def test_a_finished_run_leaves_no_checkpoint_behind(store, tmp_path: Path) -> None:
+    # Every checkpoint holds the whole state, so a run that ended keeps none (plan, M3).
     first = chunk_of(store, FIRST)
     model = Model("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)),
                   "FINAL: 1")
     with checkpoints(tmp_path / "checkpoints.db") as saver:
         deps = Deps(scope=ScopedCorpus(store), embedder=Embedder(), model=model, search=SEARCH)
         outcome = run(QUESTION, deps, saver=saver, thread_id="job-1")
-        from verbatim.agents.graphs import build_ask
-        saved = build_ask(saver).get_state({"configurable": {"thread_id": "job-1"}}).values
-    assert outcome.status == COMPLETE and saved["status"] == COMPLETE and saved["returned"] == 1
+        assert saver.get_tuple({"configurable": {"thread_id": "job-1"}}) is None
+    assert outcome.status == COMPLETE and outcome.state["returned"] == 1
 
 
 # -- the paths between: problems, caps and the Lead's passages ---------------------------
@@ -358,7 +358,7 @@ def test_the_leads_turns_are_capped(store, monkeypatch) -> None:
 def test_a_lead_that_calls_no_model_is_capped_by_its_turns(store) -> None:
     # The turn cap counts decisions, not model calls, so a rule policy cannot loop.
     class Inspecting:
-        def decide(self, view, refuse, ask):
+        def decide(self, view, facts, refuse, ask):
             return Inspect(ids=(first,))
 
     first = chunk_of(store, FIRST)
@@ -383,7 +383,7 @@ def test_a_verifier_the_lead_queues_with_no_attempt_left_cannot_send_back(store)
                   "ACTION: [2] repair\nNEXT: writer", "ACTION: [2] drop\nNEXT: done", "FINAL: 1")
     outcome = ask(store, model, budget=Budget(max_attempts=1))
     assert outcome.status == COMPLETE and len(outcome.answer.citations) == 1
-    assert "NO WRITER ATTEMPTS ARE LEFT" in model.calls[3][2]
+    assert "THE DRAFT CANNOT GO BACK" in model.calls[3][2]
     assert "nothing can be repaired" in model.calls[4][2]
 
 
@@ -738,3 +738,382 @@ def test_a_marker_with_no_cite_line_the_verifier_drops_is_removed_in_the_repair(
     assert outcome.status == COMPLETE and outcome.returned == 2
     repair = model.calls[4][2]
     assert "Remove the marker [2]" in repair and "there is no CITE [2] line" not in repair
+
+
+# -- M3: the plan's scripted runs, and v1's rules as the Lead -------------------------------
+
+
+def test_v1s_rules_as_the_lead_answer_as_v1s_plain_ask(store) -> None:
+    from rule_policy import RulePolicy
+
+    first = chunk_of(store, FIRST)
+    model = Model("Machine translation results", cite(f"{GOOD} [1].", (1, first, GOOD)))
+    outcome = ask(store, model, policy=RulePolicy())
+    assert outcome.status == COMPLETE and outcome.returned == 1
+    assert [kind for kind, _, _ in model.calls] == ["judge", "complete"]  # the Lead calls no model
+    v1 = Model(cite(f"{GOOD} [1].", (1, first, GOOD)))
+    answer_from_matches(store, v1, QUESTION, hybrid_search(store, Embedder(), QUESTION, **SEARCH),
+                        reflection=False)
+    assert model.calls[1] == v1.calls[0]
+    assert sum(step.kind == "decision" for step in outcome.ledger) == 2
+
+
+def test_v1s_rules_return_the_repair_v1_would_keep(store) -> None:
+    from rule_policy import RulePolicy
+
+    first = chunk_of(store, FIRST)
+    model = Model("Machine translation results", failed_draft(store), "ACTION: [2] repair\nNEXT: writer",
+                  cite(f"{GOOD} [1].", (1, first, GOOD)))
+    outcome = ask(store, model, policy=RulePolicy())
+    assert outcome.status == COMPLETE and outcome.returned == 2
+
+
+def test_v1s_rules_abstain_when_nothing_is_found(store) -> None:
+    from rule_policy import RulePolicy
+
+    model = Model()
+    deps = Deps(scope=ScopedCorpus(store, [FIRST, SECOND]), embedder=Embedder(), model=model,
+                search=SEARCH, policy=RulePolicy())
+    outcome = run(QUESTION, deps)
+    assert outcome.status == ABSTAINED and model.calls == []
+
+
+def test_a_strategy_retry_researches_and_writes_again(store) -> None:
+    # The first attempt cites nothing; the Lead researches, and the second is written
+    # from what research found, after the opening passage.
+    first, second = chunk_of(store, FIRST), chunk_of(store, SECOND)
+    sentence = "Dropout of 0.1 was applied to the output of each sub-layer of the model"
+    model = Model("Machine translation results", "NEXT: writer",
+                  {"answer": "The passages do not say how the model was regularised.", "citations": []},
+                  "NEXT: researcher, writer\nBRIEF: how dropout was applied",
+                  "CALL: search_chunks\nquery: dropout sub-layer", "DONE: dropout of 0.1 on each sub-layer",
+                  cite(f"{sentence} [1].", (1, second, sentence)), "FINAL: 2")
+    deps = Deps(scope=ScopedCorpus(store), embedder=Embedder(), model=model,
+                search={**SEARCH, "limit": 1})
+    outcome = run(QUESTION, deps)
+    assert outcome.status == COMPLETE and outcome.returned == 2
+    assert [d.brief.passage_ids for d in outcome.state["drafts"]] == [(first,), (first, second)]
+    assert "it has no verified citation" in model.calls[3][2]
+
+
+def test_a_recency_question_goes_to_the_catalogue(store) -> None:
+    first = chunk_of(store, FIRST)
+    model = Model("Machine translation results", "NEXT: researcher\nBRIEF: the newest papers on translation",
+                  "CALL: list_papers\nlimit: 5", "DONE: 2608.11111v1 and 2608.22222v1 are the newest",
+                  "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1")
+    deps = Deps(scope=ScopedCorpus(store), embedder=Embedder(), model=model, search=SEARCH)
+    outcome = run("What are the latest results on translation?", deps)
+    assert outcome.status == COMPLETE
+    assert "By v1's rule the question asks what is new" in model.calls[1][2]
+    assert "<data>" in model.calls[3][2]  # the catalogue's records went back as data
+
+
+def test_the_writer_reads_nothing_but_its_brief(store) -> None:
+    # I3: no Lead notes, no INSPECT output and no research note reach the Writer.
+    from verbatim.agents.graphs import passages_for
+    from verbatim.answers import SYSTEM_PROMPT, build_prompt
+
+    first = chunk_of(store, FIRST)
+    model = Model("Machine translation results", f"INSPECT: {first}",
+                  "NEXT: researcher, writer\nBRIEF: find the BLEU score",
+                  "CALL: search_chunks\nquery: BLEU", "DONE: A NOTE FOR THE LEAD ONLY",
+                  cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1")
+    outcome = ask(store, model)
+    assert outcome.status == COMPLETE
+    kind, system, user = next(call for call in model.calls if call[0] == "complete")
+    brief = outcome.state["drafts"][0].brief
+    assert system == SYSTEM_PROMPT
+    assert user == build_prompt(QUESTION, passages_for(ScopedCorpus(store), brief.passage_ids))
+    assert "A NOTE FOR THE LEAD ONLY" not in user
+
+
+def test_the_asker_can_restrict_the_team_and_instruct_the_lead(store) -> None:
+    model = Model("Machine translation results", "NEXT: researcher\nBRIEF: x", "ABSTAIN: stop")
+    outcome = ask(store, model, steps=("writer", "verifier"), instructions=("Read one paper only.",))
+    assert outcome.status == ABSTAINED
+    view = model.calls[1][2]
+    assert "ASKED OF YOU: Read one paper only." in view
+    assert "STEPS YOU CAN QUEUE: writer, verifier" in view
+    assert "'researcher' is not a step" in model.calls[2][2]
+
+
+
+# -- M3: resuming a run --------------------------------------------------------------------
+
+
+def stopped_run(store, saver, thread_id: str = "t1") -> Deps:
+    """A run stopped at its first draft, as Ctrl-C or a kill stops one: its checkpoint
+    holds the opening and the Lead's first decision."""
+    stopping = Model("Machine translation results", "NEXT: writer", KeyboardInterrupt())
+    deps = Deps(scope=ScopedCorpus(store), embedder=Embedder(), model=stopping, search=SEARCH)
+    with pytest.raises(KeyboardInterrupt):
+        run(QUESTION, deps, saver=saver, thread_id=thread_id, settings={"passages": 8, "deep": False})
+    return deps
+
+
+def test_a_stopped_run_resumes_where_it_stopped(store, tmp_path: Path) -> None:
+    from verbatim.agents.graphs import saved_settings
+
+    first = chunk_of(store, FIRST)
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        deps = stopped_run(store, saver)
+        assert saved_settings(saver, "t1") == (QUESTION, {"passages": 8, "deep": False})
+        resumed = Model(cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1")
+        outcome = run(None, replace(deps, model=resumed), saver=saver, thread_id="t1", resume=True)
+        assert saver.get_tuple({"configurable": {"thread_id": "t1"}}) is None
+    assert outcome.status == COMPLETE and outcome.returned == 1
+    assert [kind for kind, _, _ in resumed.calls] == ["complete", "text"]  # nothing done twice
+    assert [s.name for s in outcome.ledger if s.kind == "model"] == ["describer", "lead", "writer", "lead"]
+
+
+def test_a_resumed_run_has_the_time_its_budget_has_left(store, tmp_path: Path, monkeypatch) -> None:
+    from verbatim.agents import graphs
+
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        deps = stopped_run(store, saver)
+        monkeypatch.setattr(graphs, "time_used", lambda saver, thread_id: 30.0)
+        late = replace(deps, model=Model(), budget=Budget(max_seconds=30))
+        outcome = run(None, late, saver=saver, thread_id="t1", resume=True)
+    assert outcome.status == BUDGET_EXHAUSTED and "deadline" in outcome.reason
+
+
+def test_only_an_unfinished_run_can_be_resumed(store, tmp_path: Path) -> None:
+    deps = Deps(scope=ScopedCorpus(store), embedder=Embedder(), model=Model(), search=SEARCH)
+    with pytest.raises(ValueError, match="checkpoint"):
+        run(None, deps, resume=True)
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        with pytest.raises(ValueError, match="no run to resume"):
+            run(None, deps, saver=saver, thread_id="never", resume=True)
+
+
+def test_a_failed_run_keeps_its_checkpoint_to_be_resumed(store, tmp_path: Path) -> None:
+    from verbatim.agents.graphs import latest_thread
+
+    failing = Model("Machine translation results", "NEXT: writer", RuntimeError("the server went away"))
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        deps = Deps(scope=ScopedCorpus(store), embedder=Embedder(), model=failing, search=SEARCH)
+        outcome = run(QUESTION, deps, saver=saver, thread_id="t2")
+        assert outcome.status == ERROR
+        assert saver.get_tuple({"configurable": {"thread_id": "t2"}}) is not None
+        # The failed call is counted once, with the steps the checkpoint already held.
+        assert [(s.kind, s.name) for s in outcome.ledger] == [
+            ("model", "describer"), ("model", "lead"), ("decision", "lead"), ("model", "writer")]
+        stopped_run(store, saver, "t3")
+        assert latest_thread(saver) == "t3"
+    with checkpoints(tmp_path / "empty.db") as saver:
+        assert latest_thread(saver) is None
+
+
+def test_a_resumed_run_that_fails_counts_the_steps_taken_before_it_stopped(store, tmp_path: Path) -> None:
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        deps = stopped_run(store, saver)
+        failing = replace(deps, model=Model(RuntimeError("the model server went away")))
+        outcome = run(None, failing, saver=saver, thread_id="t1", resume=True)
+    assert outcome.status == ERROR
+    # Two steps from before the stop, from the checkpoint; the failed call from this process.
+    assert [(s.kind, s.name) for s in outcome.ledger] == [
+        ("model", "describer"), ("model", "lead"), ("decision", "lead"), ("model", "writer")]
+
+
+def test_a_run_its_budget_ends_says_so_in_the_runs_terms(store) -> None:
+    # Live: "0 of 0 calls spent" was the last step's share, not the run's limit.
+    first = chunk_of(store, FIRST)
+    model = Model("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)))
+    outcome = ask(store, model, budget=Budget(max_calls=3))
+    assert outcome.status == BUDGET_EXHAUSTED and outcome.reason == "the run's 3 model calls are spent"
+    tokens = ask(store, Model("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD))),
+                 budget=Budget(max_tokens=40))
+    assert tokens.status == BUDGET_EXHAUSTED and tokens.reason == "the run's 40 tokens are spent"
+
+
+def test_research_the_budget_cannot_run_is_refused_and_the_lead_told_what_is_left(store) -> None:
+    first = chunk_of(store, FIRST)
+    # Of five calls, the describer and the Lead's decision take two and three are kept
+    # for an answer: none for research.
+    model = Model("Machine translation results", "NEXT: researcher\nBRIEF: find more", "NEXT: writer",
+                  cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1")
+    outcome = ask(store, model, budget=Budget(max_calls=5))
+    assert outcome.status == COMPLETE and outcome.returned == 1
+    view = model.calls[1][2]
+    assert "LIMITS: 4 model calls left, too few for research" in view
+    assert "STEPS YOU CAN QUEUE: writer, verifier" in view  # research is not on offer
+    assert "no model calls are left for research" in model.calls[2][2]
+
+
+def test_a_send_back_needs_the_calls_for_its_repair(store) -> None:
+    # The Lead queues the Verifier with two calls left: a repair and the Lead's turn after
+    # it would not fit, so the draft cannot go back.
+    model = Model("Machine translation results", "NEXT: writer, verifier", failed_draft(store),
+                  "ACTION: [2] repair\nNEXT: writer", "ACTION: [2] drop\nNEXT: done")
+    outcome = ask(store, model, budget=Budget(max_calls=5))
+    assert "THE DRAFT CANNOT GO BACK" in model.calls[3][2] and "nothing can be repaired" in model.calls[4][2]
+    assert outcome.status == BUDGET_EXHAUSTED and outcome.returned == 1 and len(outcome.state["drafts"]) == 1
+    # Two calls left after a flagged draft: the Verifier is not run on its own.
+    short = Model("Machine translation results", "NEXT: writer", failed_draft(store), "FINAL: 1")
+    outcome = ask(store, short, budget=Budget(max_calls=5))
+    assert outcome.status == COMPLETE and [kind for kind, _, _ in short.calls] == ["judge", "text", "complete", "text"]
+
+
+def test_the_lead_is_told_when_its_decision_is_the_runs_last_call(store) -> None:
+    # Live: on the last call the Lead queued a writer step that had no call to run.
+    first = chunk_of(store, FIRST)
+    model = Model("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1")
+    outcome = ask(store, model, budget=Budget(max_calls=4))
+    assert outcome.status == COMPLETE
+    last = "THIS IS THE RUN'S LAST MODEL CALL: no step can run after it. Return an attempt with FINAL, or ABSTAIN."
+    assert last not in model.calls[1][2] and last in model.calls[3][2]
+    assert model.calls[3][2].splitlines()[-2] == last
+
+
+
+def test_research_queued_after_research_keeps_calls_of_its_own(store) -> None:
+    # Of 10 calls: 2 spent, 3 kept for an answer, 2 for the skeptic queued after the
+    # researcher, which gets the other 3.
+    first = chunk_of(store, FIRST)
+    model = Model("Machine translation results",
+                  "NEXT: researcher, skeptic\nBRIEF: find the BLEU score\nCLAIM: it reaches 28.4 BLEU",
+                  "CALL: search_chunks\nquery: BLEU", "CALL: search_chunks\nquery: BLEU score",
+                  "CALL: search_chunks\nquery: translation", "CALL: search_chunks\nquery: BLEU fails",
+                  "DONE: nothing against it", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)),
+                  "FINAL: 1")
+    outcome = ask(store, model, budget=Budget(max_calls=10))
+    assert outcome.status == COMPLETE and sum(s.cost.calls for s in outcome.ledger) == 10
+    assert [(n.agent, n.text) for n in outcome.state["notes"]] == [
+        ("researcher", "3 of 3 calls spent"), ("skeptic", "nothing against it")]
+
+
+def test_a_run_that_does_no_research_says_nothing_of_research(store) -> None:
+    model = Model("Machine translation results", "ABSTAIN: off topic")
+    ask(store, model, steps=("writer", "verifier"), budget=Budget(max_calls=12))
+    assert "\nLIMITS: 11 model calls left\n" in model.calls[1][2]
+
+
+def test_the_last_call_line_needs_an_attempt_to_return(store) -> None:
+    # With nothing written, a writer step is the honest choice even on the last call.
+    model = Model("Machine translation results", "ABSTAIN: off topic")
+    ask(store, model, budget=Budget(max_calls=2))
+    assert "LAST MODEL CALL" not in model.calls[1][2]
+
+
+def test_whether_a_repair_fits_is_settled_at_each_verifier_reply(store) -> None:
+    # Three calls left after the draft: the Verifier follows it. Its first reply cannot be
+    # read, so its second leaves one call: a repair would take the Lead's.
+    model = Model("Machine translation results", "NEXT: writer", failed_draft(store), "It looks fine.",
+                  "ACTION: [2] repair\nNEXT: writer", "FINAL: 1")
+    outcome = ask(store, model, budget=Budget(max_calls=6))
+    assert outcome.status == COMPLETE and outcome.returned == 1 and len(outcome.state["drafts"]) == 1
+    assert '<note from="verifier">its replies could not be used, twice</note>' in model.calls[-1][2]
+
+
+def test_a_resumed_run_that_fails_in_research_counts_the_research_before_its_stop(store, tmp_path: Path) -> None:
+    # Review of M3a: those steps are in the stopped agent's own checkpoint, not yet the run's.
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        stopping = Model("Machine translation results", "NEXT: researcher\nBRIEF: find the BLEU score",
+                         "CALL: search_chunks\nquery: BLEU", KeyboardInterrupt())
+        deps = Deps(scope=ScopedCorpus(store), embedder=Embedder(), model=stopping, search=SEARCH)
+        with pytest.raises(KeyboardInterrupt):
+            run(QUESTION, deps, saver=saver, thread_id="t4")
+        failing = replace(deps, model=Model(RuntimeError("the model server went away")))
+        outcome = run(None, failing, saver=saver, thread_id="t4", resume=True)
+    assert outcome.status == ERROR
+    assert [(s.kind, s.name) for s in outcome.ledger] == [
+        ("model", "describer"), ("model", "lead"), ("decision", "lead"),
+        ("model", "researcher"), ("tool", "search_chunks"), ("model", "researcher")]
+
+
+# -- the review of M3a: slips no test caught -------------------------------------------------
+
+
+def test_the_verifier_follows_a_draft_with_exactly_the_calls_a_repair_needs(store) -> None:
+    # Three calls left after the draft: the Verifier, the repair and the Lead's turn.
+    model = Model("Machine translation results", "NEXT: writer", failed_draft(store),
+                  "ACTION: [2] drop\nNEXT: done", "FINAL: 1")
+    outcome = ask(store, model, budget=Budget(max_calls=6))
+    assert outcome.status == COMPLETE and "verifier" in [s.name for s in outcome.ledger]
+
+
+@pytest.mark.parametrize(("replies", "calls", "where"), [
+    ((), 0, "the opening's subject check"),
+    (("Machine translation results", "NEXT: writer"), 2, "the writer"),
+    (("Machine translation results", "NEXT: writer, verifier"), 3, "the verifier"),
+])
+def test_every_step_the_budget_stops_gives_the_runs_reason(store, replies, calls, where) -> None:
+    model = Model(*replies, *([failed_draft(store)] if where == "the verifier" else []))
+    outcome = ask(store, model, budget=Budget(max_calls=calls))
+    assert outcome.status == BUDGET_EXHAUSTED
+    assert outcome.reason == f"the run's {calls} model calls are spent", where
+
+
+def test_a_new_run_is_refused_on_a_thread_that_holds_one(store, tmp_path: Path) -> None:
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        deps = stopped_run(store, saver)
+        with pytest.raises(ValueError, match="already holds a run"):
+            run(QUESTION, deps, saver=saver, thread_id="t1")
+
+
+def test_a_rule_policy_reads_the_facts_the_lead_reads(store) -> None:
+    first, second = chunk_of(store, FIRST), chunk_of(store, SECOND)
+    seen = []
+
+    class Recording:
+        def decide(self, view, facts, refuse, ask):
+            seen.append(facts)
+            return Next(("researcher",), brief="how dropout was applied") if len(seen) == 1 else Abstain("x")
+
+    model = Model("Machine translation results", "CALL: search_chunks\nquery: dropout sub-layer", "DONE: found")
+    deps = Deps(scope=ScopedCorpus(store), embedder=Embedder(), model=model, search={**SEARCH, "limit": 1},
+                policy=Recording())
+    run(QUESTION, deps)
+    facts = seen[-1]
+    assert first > second and facts.board == (first, second)  # in the order found, not by id
+    assert facts.writer_default == (first, second)  # with what research found, not the opening alone
+    assert (facts.subject, facts.closeness) == ("Machine translation results", 1.0)
+
+
+def test_this_month_reads_as_recency() -> None:
+    from verbatim.retrieval import question_shape
+
+    assert question_shape("What changed in quantum error correction this month?") == "recency"
+
+
+def test_a_passage_an_attempt_cites_stays_on_a_large_board(tmp_path: Path) -> None:
+    from verbatim.agents import toolbox
+
+    papers = {f"2609.{n:05d}v1": [f"Translation quality reported as BLEU number {n}."] for n in range(1, 9)}
+    papers |= {f"2609.{n:05d}v1": [f"Benchmark score number {n} on a held-out set."] for n in range(9, 41)}
+    corpus = chunked_corpus(tmp_path, papers)
+    with corpus:
+        found = toolbox.search_chunks(ScopedCorpus(corpus), Embedder(), "benchmark score held-out set", limit=20)
+        lowest = found[-1]  # the research step's 20th find: past the board the Lead reads
+        quote = " ".join(lowest["text"].split()[:5])
+        model = Model("Translation results", "NEXT: researcher\nBRIEF: benchmark scores",
+                      "CALL: search_chunks\nquery: benchmark score held-out set\nlimit: 20", "DONE: scores",
+                      f"NEXT: writer\nPASSAGES: {lowest['chunk_id']}",
+                      cite(f"{quote} [1].", (1, lowest["chunk_id"], quote)), "ABSTAIN: stop")
+        deps = Deps(scope=ScopedCorpus(corpus), embedder=Embedder(), model=model, search=SEARCH)
+        run("What translation quality is reported?", deps)
+    assert f"- {lowest['chunk_id']}" not in model.calls[-3][2]  # not shown before it was cited
+    assert f"- {lowest['chunk_id']}" in model.calls[-1][2] and "attempt 1 cites it as [1]" in model.calls[-1][2]
+
+
+def test_a_passage_two_searches_found_takes_its_better_rank() -> None:
+    from verbatim.agents.graphs import BOARD_OTHERS, board_shown
+    from verbatim.agents.state import Evidence, Found
+
+    def found(n: int, *ranks: int) -> Evidence:
+        return Evidence(f"{n:020x}", "2608.11111v1", tuple(Found(3, "t", f"q{rank}", rank, "a") for rank in ranks))
+
+    board = [found(n, n) for n in range(1, 21)] + [found(99, 30, 1)]
+    shown = board_shown(board, (), set())
+    assert f"{99:020x}" in shown and len(shown) == BOARD_OTHERS
+
+
+@pytest.mark.parametrize(("calls", "limits", "offered"), [
+    (12, "LIMITS: 11 model calls left, 7 of them for research", "researcher, skeptic, writer, verifier"),
+    (6, "LIMITS: 5 model calls left, too few for research", "writer, verifier"),
+])
+def test_what_research_may_use_leaves_out_the_leads_own_call(store, calls, limits, offered) -> None:
+    # Of what is left, this decision's own call and the three kept for an answer.
+    model = Model("Machine translation results", "ABSTAIN: off topic")
+    ask(store, model, budget=Budget(max_calls=calls))
+    assert limits in model.calls[1][2] and f"STEPS YOU CAN QUEUE: {offered}\n" in model.calls[1][2]

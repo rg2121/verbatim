@@ -139,13 +139,15 @@ Every command takes `--help`: `uv run verbatim <command> --help`.
 | | `sample` | export a small self-contained corpus |
 | | `distill` | training examples from openly licensed papers only |
 
-**Options for `ask`:** `--deep` retries with the next retrieval strategy when
-no citation verifies; `--tools` lets the model route the question (recency to
-the catalogue, a named paper to a scoped search); `--arxiv-id` answers from one
-paper; `--max-per-paper` caps passages per paper (default 3); `--no-rerank`
-skips the reranker; `--llm` picks the Ollama model. `--deep` and `--tools`
-choose their own retrieval, so they refuse search options they would otherwise
-ignore.
+**Options for `ask`:** a lead agent answers through a small team (a researcher, a
+skeptic, the writer and a verifier) on a budget of 12 model calls; `--deep` gives
+it 30. `--plan` asks it to split the question and research each part; `--tools`
+tells it the catalogue may answer better than passages (what is recent, a named
+paper); `--arxiv-id` answers from one paper, with no research. `--max-per-paper`
+caps passages per paper (default 3), `--no-rerank` skips the reranker, and these
+reach every search the team makes; `--llm` picks the Ollama model. A result that
+is not complete says so on its first line. A run stopped with Ctrl-C or a failure
+goes on with `ask --resume`, on the corpus it read.
 
 **`report`** plans three to five section questions and answers each through the
 same verified path. `--agents` retries a section that fails verification with a

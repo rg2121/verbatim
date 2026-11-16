@@ -114,7 +114,7 @@ def build_agent(spec: AgentSpec) -> Any:
         arguments = dict(call.arguments)
         started = time.perf_counter()
         try:
-            result = toolbox.call(call.tool, arguments, deps.scope, deps.embedder)
+            result = toolbox.call(call.tool, arguments, deps.scope, deps.embedder, deps.retrieval)
         except (ValueError, TypeError) as error:
             result = {"error": str(error)}
         step = Step(key=(*position(state["at"]), 0), kind="tool", name=call.tool,

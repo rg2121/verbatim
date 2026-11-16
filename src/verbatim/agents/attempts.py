@@ -206,8 +206,9 @@ def verifier_view(draft: Draft, records: Sequence[CitationRecord], texts: Mappin
                  if problem.found_in in cited_as else f"not word for word in the passage cited as {named}")
         shown.append(f'- The quotation "{problem.quote}" is {where}')
     if not can_repair:
-        shown += ["", "NO WRITER ATTEMPTS ARE LEFT: the draft cannot go back. Decide keep, drop "
-                      "or keep_unverified, then write NEXT: done."]
+        shown += ["", "THE DRAFT CANNOT GO BACK: the run has no writer attempt, or not the model "
+                      "calls, left for a repair. Decide keep, drop or keep_unverified, then write "
+                      "NEXT: done."]
     return "\n".join(shown)
 
 
@@ -224,11 +225,15 @@ def _cited_as(draft: Draft, records: Sequence[CitationRecord]) -> dict[int, tupl
 
 
 def verify(ask: Callable[[str, str], str], draft: Draft, records: Sequence[CitationRecord],
-           texts: Mapping[str, str], *, can_repair: bool = True) -> tuple[Verification | None, tuple[str, ...]]:
+           texts: Mapping[str, str], *,
+           can_repair: bool | Callable[[], bool] = True) -> tuple[Verification | None, tuple[str, ...]]:
     """The Verifier's decision on one attempt, sent back once if it cannot be read
     or is not legal; None after two, with every reply. A marker the text uses with
     no CITE line behind it is decided as a failed citation is: it is never shown
-    as verified. With no attempts left (`can_repair` false) nothing goes back."""
+    as verified. When no repair could follow (`can_repair` false: no writer attempt
+    or not the calls left), nothing goes back; a callable is asked again at each
+    reply, since a reply sent back spends a call of its own."""
+    fits = can_repair if callable(can_repair) else (lambda: can_repair)
     checks: dict[int, tuple[str, ...]] = {}
     for record in records:  # every CITE line under a marker: two can share one
         checks[record.marker] = (*checks.get(record.marker, ()), record.check)
@@ -238,10 +243,11 @@ def verify(ask: Callable[[str, str], str], draft: Draft, records: Sequence[Citat
 
     def read(reply: str) -> Verification:
         verification = parse_verification(reply)
-        if not can_repair and (verification.repair or any(
+        if not fits() and (verification.repair or any(
                 decided.decision == contract.REPAIR for decided in verification.decisions)):
-            raise ProtocolError("no writer attempts are left, so nothing can be repaired: decide "
-                                "keep, drop or keep_unverified, and write NEXT: done")
+            raise ProtocolError("nothing can be repaired: the run has no writer attempt, or not the "
+                                "model calls, left for a repair. Decide keep, drop or keep_unverified, "
+                                "and write NEXT: done")
         if why := contract.verification_refused(verification, checks):
             raise ProtocolError(why)
         if verification.repair and not repair_facts(draft, decide(records, verification),
@@ -249,7 +255,7 @@ def verify(ask: Callable[[str, str], str], draft: Draft, records: Sequence[Citat
             raise ProtocolError("there is nothing left to repair: write NEXT: done")
         return verification
 
-    return ask_twice(ask, VERIFIER_SYSTEM, verifier_view(draft, records, texts, can_repair), read)
+    return ask_twice(ask, VERIFIER_SYSTEM, verifier_view(draft, records, texts, fits()), read)
 
 
 def as_decided(draft: Draft, records: Sequence[CitationRecord], matches: Sequence[ChunkMatch],

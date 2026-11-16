@@ -28,12 +28,13 @@ class Evidence:
     definitional_subject: str | None = None
     named_after: tuple[str, ...] = ()
 
-    def lines(self) -> list[str]:
-        """The disclosure, as lines to print under an answer."""
+    def lines(self, answered: bool = True) -> list[str]:
+        """The disclosure, as lines to print under an answer, or under a result
+        with none (`answered` false: the passages were searched, not answered from)."""
         if not self.passages:
             return []
-        told = [f"Answered from {self.passages} passages in {self.papers} paper"
-                f"{'s' if self.papers != 1 else ''}."]
+        told = [f"{'Answered from' if answered else 'Searched'} {self.passages} passages in "
+                f"{self.papers} paper{'s' if self.papers != 1 else ''}."]
         if self.papers < THIN_EVIDENCE_PAPERS:
             told.append("All of it from a single paper.")
         if self.subject:

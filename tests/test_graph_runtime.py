@@ -609,3 +609,12 @@ def test_a_call_that_fails_before_any_usage_is_one_call_and_reaches_the_log() ->
     with pytest.raises(ConnectionError):
         meter.complete_text("system", "user")
     assert [step.cost.calls for step in meter.steps] == [1] and log == meter.steps
+
+
+
+def test_a_share_of_no_calls_says_so_plainly() -> None:
+    from verbatim.agents.runtime import Deadline, limit_reached
+    from verbatim.agents.state import Allowance
+
+    assert limit_reached(Allowance(calls=0), [], Deadline()) == "no model calls were left for it"
+    assert limit_reached(Allowance(calls=1), [], Deadline()) is None

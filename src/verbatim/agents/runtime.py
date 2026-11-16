@@ -98,7 +98,8 @@ def limit_reached(allowance: Allowance, steps: Sequence[Step], deadline: Deadlin
         return "the deadline passed"
     used = spent(steps)
     if allowance.calls is not None and used.calls + 1 > allowance.calls:
-        return f"{used.calls} of {allowance.calls} calls spent"
+        return ("no model calls were left for it" if allowance.calls == 0
+                else f"{used.calls} of {allowance.calls} calls spent")
     if allowance.tokens is not None and used.tokens >= allowance.tokens:
         return f"{used.tokens:,} of {allowance.tokens:,} tokens spent"
     return None

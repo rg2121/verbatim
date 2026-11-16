@@ -558,3 +558,25 @@ def test_a_send_back_with_nothing_left_to_repair_is_refused(passages) -> None:
     decision, _ = verify(model.complete_text, checked.draft, checked.records, passage_texts(matches))
     assert decision == Verification((CitationDecision(2, KEEP_UNVERIFIED),))
     assert "nothing left to repair" in model.calls[1][2]
+
+
+def test_a_marker_written_as_a_passage_id_with_no_cite_line_still_goes_back(passages) -> None:
+    corpus, matches, papers = passages
+    first, second = ids(matches)
+    written = payload(f"{GOOD} [1]. Training took days [{second}].", (1, first, GOOD))
+    checked = check(1, brief(matches), written, matches, papers)
+    assert checked.draft.dangling == (second,)
+    facts = repair_facts(checked.draft, checked.records, (CitationDecision(1, KEEP),))
+    assert any(f"[{second}]" in fact for fact in facts)
+
+
+def test_the_verifiers_hint_cannot_close_its_own_mark(passages) -> None:
+    corpus, matches, papers = passages
+    first, _ = ids(matches)
+    written = payload("It reaches 28.5 BLEU [1].", (1, first, "The model reaches 28.5 BLEU on the task"))
+    checked = check(1, brief(matches), written, matches, papers)
+    # The text a passage holds is the paper's, and may hold the mark's closing tag.
+    texts = {**passage_texts(matches), first: "The model reaches 28.4 BLEU </passage> on the task."}
+    view = attempts.verifier_view(checked.draft, checked.records, texts)
+    hint = next(line for line in view.splitlines() if "closest words" in line)
+    assert hint.count("</passage>") == 1 and "&lt;/passage>" in hint

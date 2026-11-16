@@ -14,7 +14,6 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
-import re
 import sqlite3
 import threading
 from typing import Any
@@ -27,16 +26,8 @@ from verbatim.corpus import CorpusStore
 from verbatim.critique import critique as run_critique
 from verbatim.embedding import Embedder
 from verbatim.evidence import describe_evidence
-from verbatim.graph import definitional_subject
 from verbatim.report import Report, ReportSection, plan_sections
-from verbatim.retrieval import comparison_shaped, default_search_options, hybrid_search
-
-# Questions about what is new, which passage similarity cannot answer and the
-# tool-using agent can, by choosing the recency tool.
-RECENCY = re.compile(
-    r"\b(?:latest|newest|most recent|recently|this (?:week|month|year)|last (?:week|month|year))\b",
-    re.IGNORECASE,
-)
+from verbatim.retrieval import default_search_options, hybrid_search, question_shape
 
 # The strategies each shape tries, in order. Every rung retrieves differently, so
 # a retry is never blind; "agent" lets a model choose a tool.
@@ -54,17 +45,6 @@ STRATEGY_FLAGS: dict[str, dict[str, bool]] = {
 }
 ACCEPTED = "accepted"
 RETRY = "retry"
-
-
-def question_shape(question: str) -> str:
-    """Which ladder a section climbs. Deterministic, like the retrieval gates."""
-    if RECENCY.search(question):
-        return "recency"
-    if comparison_shaped(question):
-        return "comparison"
-    if definitional_subject(question) is not None:
-        return "definitional"
-    return "open"
 
 
 @dataclass(frozen=True)
