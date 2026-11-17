@@ -7,10 +7,12 @@ process, sees what was already spent. Before a fan-out each branch gets an equal
 share of what is left, less what is kept back for the steps after the join; what
 a branch leaves unspent is there again at the join. Time is one deadline for the
 whole run, which every branch checks before each call; a resumed run gets only
-what its budget has left after the time it already used.
+what its budget has left after the time it already used, counted session by
+session so the time it sat stopped is not.
 
 One thread holds one run: a new run takes a new thread id, and an unfinished one
-is resumed with no input.
+is resumed with no input. One process runs a run at a time: it holds the run
+while it runs it (`holding`).
 """
 
 from __future__ import annotations
@@ -19,11 +21,19 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 import dataclasses
 from datetime import datetime
+import os
 from pathlib import Path
 import sqlite3
+import threading
 import time
 import typing
 from typing import Any
+from urllib.parse import quote
+
+try:
+    import fcntl
+except ImportError:  # Windows has no flock; there a run is not held
+    fcntl = None  # type: ignore[assignment]
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -33,6 +43,9 @@ from verbatim.agents.state import RECORDS, Allowance, Step, spent
 from verbatim.contracts import Budget, Cost
 
 BUSY_TIMEOUT = 30  # seconds a writer waits for another process instead of failing
+# Checkpoint metadata: when the session that wrote the checkpoint began. graphs.run
+# stamps it on every checkpoint of a run, nested graphs' too.
+SESSION = "session_started"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -230,11 +243,92 @@ def refuse_used_thread(checkpointer: Any, config: dict[str, Any]) -> None:
 
 
 def time_used(checkpointer: Any, thread_id: str) -> float:
-    """Wall time a run has used: from its first checkpoint to its latest, nested
-    graphs' included. Time after the latest checkpoint, up to a kill, is lost."""
-    stamps = [datetime.fromisoformat(saved.checkpoint["ts"])
-              for saved in checkpointer.list({"configurable": {"thread_id": thread_id}})]
-    return (max(stamps) - min(stamps)).total_seconds() if stamps else 0.0
+    """Wall time a run has used over every session that ran it: from each
+    session's start (SESSION) to its latest checkpoint, nested graphs' included,
+    so the time a run sat stopped between sessions is not counted. Time after a
+    session's latest checkpoint, up to a kill, is lost. Checkpoints with no
+    session count from the first of them to the last."""
+    sessions: dict[float | None, list[float]] = {}
+    for saved in checkpointer.list({"configurable": {"thread_id": thread_id}}):
+        at = datetime.fromisoformat(saved.checkpoint["ts"]).timestamp()
+        sessions.setdefault((saved.metadata or {}).get(SESSION), []).append(at)
+    return sum(max(stamps) - (min(stamps) if began is None else min(began, *stamps))
+               for began, stamps in sessions.items())
+
+
+class RunInProgress(RuntimeError):
+    """A run another process is running now."""
+
+
+_HELD: set[tuple[Path, int]] = set()  # the holds this process has, by hold file and thread
+
+
+def _hold_file(saver: Any, thread_id: str) -> Path | None:
+    """Where a run's hold lives: beside the checkpoint file the saver writes.
+    None for a saver with no file, which no other process can reach."""
+    connection = getattr(saver, "conn", None)
+    if fcntl is None or not isinstance(connection, sqlite3.Connection):
+        return None
+    files = [row[2] for row in connection.execute("PRAGMA database_list") if row[1] == "main"]
+    if not files or not files[0]:
+        return None
+    return Path(f"{files[0]}.runs") / f"{quote(thread_id, safe='')}.lock"
+
+
+@contextmanager
+def holding(saver: Any, thread_id: str) -> Iterator[None]:
+    """Hold a run while this process runs it, so no other process runs it too:
+    two processes resuming one run would each spend its budget and write its
+    checkpoints. The system lets go of a hold when its process ends, however it
+    ends, so a killed run is not left held. The thread that holds a run holds it
+    still when it takes it again, as `ask` holds a run before it records and runs
+    it; any other thread is refused, as another process is."""
+    path = _hold_file(saver, thread_id)
+    if path is None:
+        yield
+        return
+    held = (path, threading.get_ident())
+    if held in _HELD:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        handle = path.open("a")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            raise RunInProgress(f"run {thread_id} is still going in another process") from None
+        try:
+            if os.stat(path).st_ino == os.fstat(handle.fileno()).st_ino:
+                break
+        except FileNotFoundError:
+            pass
+        handle.close()  # a run that just ended removed this file: hold the one there now
+    _HELD.add(held)
+    try:
+        yield
+    finally:
+        _HELD.discard(held)
+        path.unlink(missing_ok=True)  # while still held, so no one holds a removed file
+        handle.close()
+
+
+def running(saver: Any, thread_id: str) -> bool:
+    """Whether another process, or another thread, is running the run now."""
+    try:
+        with holding(saver, thread_id):
+            return False
+    except RunInProgress:
+        return True
+
+
+def threads(saver: Any) -> list[str]:
+    """Every thread the checkpoint file holds a run for, the latest saved first:
+    checkpoint ids sort in the order they were written."""
+    rows = saver.conn.execute("SELECT thread_id FROM checkpoints WHERE checkpoint_ns = '' "
+                              "GROUP BY thread_id ORDER BY max(checkpoint_id) DESC").fetchall()
+    return [row[0] for row in rows]
 
 
 def v1_events(graph: Any, inputs: Any, config: dict[str, Any],

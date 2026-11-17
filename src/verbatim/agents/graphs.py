@@ -27,7 +27,10 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+from datetime import datetime
+import time
 from typing import Annotated, Any, TypedDict
 
 from langgraph.config import get_stream_writer
@@ -67,13 +70,17 @@ from verbatim.agents.lead import AgentPolicy, LeadFacts, LeadPolicy, lead_view
 from verbatim.agents.react import PROTOCOL, AgentSpec, build_agent
 from verbatim.agents.roster import RESEARCHER, SKEPTIC
 from verbatim.agents.runtime import (
+    SESSION,
     Deadline,
     Metered,
     OutOfBudget,
+    holding,
     position,
     refuse_used_thread,
     require_checkpointable,
+    running,
     shares,
+    threads,
     time_used,
 )
 from verbatim.agents.scoped import ScopedCorpus
@@ -603,44 +610,56 @@ def run(question: str | None, deps: Deps, *, saver: Any = None, thread_id: str =
     terminal state its checkpoints are deleted, since each holds the whole state;
     a run stopped short keeps them. Any failure of the machinery ends it in
     `error`, keeping its checkpoints, with every step it took in its ledger, the
-    failed node's included (I5)."""
+    failed node's included (I5). While it runs, this process holds it, and a run
+    another process holds is refused (runtime.RunInProgress); each of its
+    checkpoints names the session that wrote it, so its time is counted session
+    by session."""
     config: dict[str, Any] = {"configurable": {"thread_id": thread_id},
-                              "recursion_limit": RECURSION_LIMIT}
-    options: dict[str, Any] = {}
-    used = 0.0
-    inputs: dict[str, Any] | None = {"question": question, "settings": dict(settings or {})}
-    if resume:
-        if saver is None:
-            raise ValueError("only a run with a checkpoint file can be resumed")
-        if saver.get_tuple(config) is None:
-            raise ValueError(f"thread {thread_id!r} holds no run to resume")
-        used, inputs = time_used(saver, thread_id), None
-    elif saver is not None:
-        refuse_used_thread(saver, config)
-    if saver is not None:  # LangGraph 1.2.11 fails on `durability` without a checkpointer
-        options["durability"] = "sync"
-    if deps.deadline.at is None and deps.budget.max_seconds is not None:
-        deps = replace(deps, deadline=Deadline.for_budget(deps.budget, used, clock=deps.deadline.clock))
-    sink: list[Step] = []
-    deps = replace(deps, sink=sink)
-    graph = build_ask(saver)
-    try:
-        state = graph.invoke(inputs, config, context=deps, **options)
-    except Exception as error:  # noqa: BLE001 - every failure ends in a terminal state
-        saved = _saved_steps(graph, config) if saver is not None else []
-        steps = {step.key: step for step in (*saved, *sink)}
-        return Outcome(ERROR, None, None, f"{type(error).__name__}: {error}", None,
-                       tuple(steps[key] for key in sorted(steps)), {}, error)
-    if saver is not None and state.get("status") in TERMINAL_STATES:
-        saver.delete_thread(thread_id)
+                              "recursion_limit": RECURSION_LIMIT, "metadata": {SESSION: time.time()}}
+    with holding(saver, thread_id) if saver is not None else nullcontext():
+        options: dict[str, Any] = {}
+        used = 0.0
+        inputs: dict[str, Any] | None = {"question": question, "settings": dict(settings or {})}
+        if resume:
+            if saver is None:
+                raise ValueError("only a run with a checkpoint file can be resumed")
+            if saver.get_tuple(config) is None:
+                raise ValueError(f"thread {thread_id!r} holds no run to resume")
+            used, inputs = time_used(saver, thread_id), None
+        elif saver is not None:
+            refuse_used_thread(saver, config)
+        if saver is not None:  # LangGraph 1.2.11 fails on `durability` without a checkpointer
+            options["durability"] = "sync"
+        if deps.deadline.at is None and deps.budget.max_seconds is not None:
+            deps = replace(deps, deadline=Deadline.for_budget(deps.budget, used, clock=deps.deadline.clock))
+        sink: list[Step] = []
+        deps = replace(deps, sink=sink)
+        graph = build_ask(saver)
+        try:
+            state = graph.invoke(inputs, config, context=deps, **options)
+        except Exception as error:  # noqa: BLE001 - every failure ends in a terminal state
+            saved = _steps_in(graph.get_state(config, subgraphs=True)) if saver is not None else []
+            steps = {step.key: step for step in (*saved, *sink)}
+            return Outcome(ERROR, None, None, f"{type(error).__name__}: {error}", None,
+                           tuple(steps[key] for key in sorted(steps)), {}, error)
+        if saver is not None and state.get("status") in TERMINAL_STATES:
+            saver.delete_thread(thread_id)
     return Outcome(state["status"], state.get("result"), state.get("returned"),
                    state.get("reason", ""), state.get("shown"), tuple(state.get("ledger", ())), state)
 
 
-def _saved_steps(graph: Any, config: dict[str, Any]) -> list[Step]:
+def shown_passages(scope: ScopedCorpus, outcome: Outcome) -> list[ChunkMatch]:
+    """The passages a result rests on, as the front ends show them: the returned
+    attempt's, else the opening search's; none for a run that failed, which keeps
+    no state."""
+    drafts = {draft.number: draft for draft in outcome.state.get("drafts", [])}
+    return passages_for(scope, drafts[outcome.returned].brief.passage_ids if outcome.returned in drafts
+                        else outcome.state.get("opening", []))
+
+
+def _steps_in(snapshot: StateSnapshot) -> list[Step]:
     """Every ledger step a run's checkpoints hold: the run's own, and those of an
     agent stopped inside its node, which reach the run's ledger only when its node ends."""
-    snapshot = graph.get_state(config, subgraphs=True)
     steps = list(snapshot.values.get("ledger", []))
     for task in snapshot.tasks:
         if isinstance(task.state, StateSnapshot):
@@ -658,7 +677,41 @@ def saved_settings(saver: Any, thread_id: str) -> tuple[str, dict[str, Any]] | N
 
 
 def latest_thread(saver: Any) -> str | None:
-    """The thread of the run checkpointed last, or None: finished runs keep no
-    checkpoint, so this is the latest run stopped short."""
-    newest = next(iter(saver.list(None, limit=1)), None)
-    return None if newest is None else newest.config["configurable"]["thread_id"]
+    """The run checkpointed last that no process is running now, or None:
+    finished runs keep no checkpoint, so this is the latest run stopped short."""
+    return next((thread for thread in threads(saver) if not running(saver, thread)), None)
+
+
+@dataclass(frozen=True)
+class StoppedRun:
+    """A run stopped short, as its latest checkpoint holds it."""
+
+    thread: str
+    saved: datetime  # when its latest checkpoint was written
+    question: str
+    calls: int  # the model calls it has spent, an agent's stopped inside its node included
+    running: bool  # another process is running it now
+    settings: dict[str, Any]
+
+
+def stopped(saver: Any) -> list[StoppedRun]:
+    """Every run the checkpoint file holds, the latest saved first: runs stopped
+    short, and runs another process is running now."""
+    graph, found = build_ask(saver), []
+    for thread in threads(saver):
+        snapshot = graph.get_state({"configurable": {"thread_id": thread}}, subgraphs=True)
+        values = snapshot.values
+        if "question" in values:
+            found.append(StoppedRun(thread, datetime.fromisoformat(snapshot.created_at), values["question"],
+                                    spent(_steps_in(snapshot)).calls, running(saver, thread),
+                                    dict(values.get("settings") or {})))
+    return found
+
+
+def discard(saver: Any, thread_id: str) -> None:
+    """Delete a stopped run's checkpoints. One another process is running is
+    refused (runtime.RunInProgress), and one the file does not hold."""
+    if saver.get_tuple({"configurable": {"thread_id": thread_id}}) is None:
+        raise ValueError(f"no stopped run {thread_id}")
+    with holding(saver, thread_id):
+        saver.delete_thread(thread_id)

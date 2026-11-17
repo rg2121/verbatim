@@ -618,3 +618,132 @@ def test_a_share_of_no_calls_says_so_plainly() -> None:
 
     assert limit_reached(Allowance(calls=0), [], Deadline()) == "no model calls were left for it"
     assert limit_reached(Allowance(calls=1), [], Deadline()) is None
+
+
+# -- M3b: a run's time over its sessions, and one process per run ---------------------------
+
+
+class Listed:
+    """A checkpointer as time_used reads it: each checkpoint's time and metadata."""
+
+    def __init__(self, *saved: tuple[float, dict]) -> None:
+        self.saved = saved
+
+    def list(self, config: dict) -> list:
+        from datetime import UTC, datetime
+        from types import SimpleNamespace
+
+        return [SimpleNamespace(checkpoint={"ts": datetime.fromtimestamp(at, UTC).isoformat()},
+                                metadata=metadata) for at, metadata in self.saved]
+
+
+def test_a_run_has_used_only_the_time_its_sessions_ran() -> None:
+    from verbatim.agents.runtime import SESSION
+
+    # Started at 1000 and saved until 1010; stopped for an hour; resumed at 4610 and saved
+    # until 4615. The resumed session's first save came after a step of 3 s, counted too.
+    saver = Listed((1000.2, {SESSION: 1000.0}), (1010.0, {"source": "loop", SESSION: 1000.0}),
+                   (4613.0, {SESSION: 4610.0}), (4615.0, {SESSION: 4610.0}))
+    assert time_used(saver, "t") == pytest.approx(15.0)
+
+
+def test_checkpoints_saved_before_sessions_were_stamped_count_from_first_to_last() -> None:
+    assert time_used(Listed((1000.0, {}), (1010.0, {"source": "loop"})), "t") == pytest.approx(10.0)
+    assert time_used(Listed(), "t") == 0.0
+
+
+def test_a_run_is_held_by_one_holder_at_a_time(tmp_path: Path) -> None:
+    from helpers import held_elsewhere
+    from verbatim.agents.runtime import RunInProgress, holding, running
+
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        with held_elsewhere(saver, "t1"):
+            assert running(saver, "t1") and not running(saver, "t2")
+            with pytest.raises(RunInProgress, match="run t1 is still going in another process"):
+                with holding(saver, "t1"):
+                    pass
+        assert not running(saver, "t1")
+        # The holder holds it still when it takes it again: ask holds a run, then runs it.
+        with holding(saver, "t1"), holding(saver, "t1"):
+            pass
+    # A run's hold goes when it ends, so nothing is left beside the checkpoint file.
+    assert list((tmp_path / "checkpoints.db.runs").iterdir()) == []
+
+
+def test_a_runs_hold_stays_beside_its_checkpoint_file_whatever_the_runs_id(tmp_path: Path) -> None:
+    from verbatim.agents.runtime import holding
+
+    with checkpoints(tmp_path / "checkpoints.db") as saver, holding(saver, "../escape"):
+        assert [path.name for path in (tmp_path / "checkpoints.db.runs").iterdir()] == ["..%2Fescape.lock"]
+        assert not (tmp_path / "escape.lock").exists()
+
+
+def test_a_hold_on_a_file_its_last_holder_just_removed_is_not_taken(tmp_path: Path, monkeypatch) -> None:
+    from verbatim.agents import runtime
+    from verbatim.agents.runtime import RunInProgress, holding
+
+    real, path, other = runtime.fcntl.flock, tmp_path / "checkpoints.db.runs" / "t1.lock", []
+
+    def racing(handle, flags):
+        if not other:
+            # Between this holder's open and its lock, the run's last holder let go and
+            # removed the file, and another holder took the run under a new one.
+            path.unlink()
+            other.append(path.open("a"))
+            real(other[0], runtime.fcntl.LOCK_EX | runtime.fcntl.LOCK_NB)
+        return real(handle, flags)
+
+    monkeypatch.setattr(runtime.fcntl, "flock", racing)
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        try:
+            with pytest.raises(RunInProgress):
+                with holding(saver, "t1"):
+                    pass
+        finally:
+            other[0].close()
+
+
+def test_a_saver_with_no_file_runs_in_one_process_and_holds_nothing() -> None:
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from verbatim.agents.runtime import holding, running
+
+    saver = InMemorySaver()
+    with holding(saver, "t1"), holding(saver, "t1"):
+        assert not running(saver, "t1")
+
+
+HOLD = """
+import sys, time
+from pathlib import Path
+from verbatim.agents.runtime import checkpoints, holding
+with checkpoints(Path(sys.argv[1])) as saver, holding(saver, sys.argv[2]):
+    Path(sys.argv[3]).write_text("held")
+    time.sleep(120)
+"""
+
+
+def test_a_killed_process_holds_its_run_no_longer(tmp_path: Path) -> None:
+    from verbatim.agents.runtime import running
+
+    db, held = tmp_path / "checkpoints.db", tmp_path / "held"
+    holder = subprocess.Popen([sys.executable, "-c", HOLD, str(db), "t1", str(held)])
+    try:
+        wait_for(held.exists, lambda: "the holder never took the run")
+        with checkpoints(db) as saver:
+            assert running(saver, "t1")
+    finally:
+        holder.kill()  # SIGKILL: no cleanup runs, and the system lets go of the hold
+        holder.wait()
+    with checkpoints(db) as saver:
+        assert not running(saver, "t1")
+
+
+def test_threads_are_listed_newest_first(tmp_path: Path) -> None:
+    from verbatim.agents.runtime import threads
+
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        assert threads(saver) == []
+        for thread in ("older", "newer"):
+            run(Deps(model=ScriptedModel()), saver=saver, thread=thread)
+        assert threads(saver) == ["newer", "older"]

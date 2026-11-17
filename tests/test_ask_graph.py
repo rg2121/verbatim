@@ -1117,3 +1117,112 @@ def test_what_research_may_use_leaves_out_the_leads_own_call(store, calls, limit
     model = Model("Machine translation results", "ABSTAIN: off topic")
     ask(store, model, budget=Budget(max_calls=calls))
     assert limits in model.calls[1][2] and f"STEPS YOU CAN QUEUE: {offered}\n" in model.calls[1][2]
+
+
+# -- M3b: sessions, one process per run, and stopped runs ----------------------------------
+
+
+def sessions(saver, thread_id: str = "t1") -> list:
+    """The session each of a run's checkpoints was written in, nested graphs' included."""
+    from verbatim.agents.runtime import SESSION
+
+    return [(saved.config["configurable"]["checkpoint_ns"], saved.metadata.get(SESSION))
+            for saved in saver.list({"configurable": {"thread_id": thread_id}})]
+
+
+def test_every_checkpoint_says_which_session_wrote_it_nested_ones_too(store, tmp_path: Path) -> None:
+    from verbatim.agents.graphs import stopped
+
+    stopping = Model("Machine translation results", "NEXT: researcher, writer\nBRIEF: how dropout was applied",
+                     "CALL: search_chunks\nquery: dropout sub-layer", KeyboardInterrupt())
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        deps = Deps(scope=ScopedCorpus(store), embedder=Embedder(), model=stopping, search=SEARCH)
+        with pytest.raises(KeyboardInterrupt):  # stopped inside the researcher's own graph
+            run(QUESTION, deps, saver=saver, thread_id="t1")
+        first = sessions(saver)
+        # The researcher's call is saved in its own graph; the listing counts it too.
+        assert [item.calls for item in stopped(saver)] == [3]
+        resumed = Model("DONE: dropout of 0.1", KeyboardInterrupt())
+        with pytest.raises(KeyboardInterrupt):
+            run(None, replace(deps, model=resumed), saver=saver, thread_id="t1", resume=True)
+        both = sessions(saver)
+    assert any(namespace for namespace, _ in first)  # the researcher's checkpoints are listed
+    assert len({session for _, session in first}) == 1 and None not in {session for _, session in first}
+    assert len({session for _, session in both}) == 2 and set(first) < set(both)
+
+
+def test_a_run_resumed_twice_counts_none_of_the_time_it_sat_stopped(store, tmp_path: Path) -> None:
+    import time
+
+    from verbatim.agents.runtime import time_used
+
+    first = chunk_of(store, FIRST)
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        deps = stopped_run(store, saver)  # the first session: stopped at the writer
+        time.sleep(0.5)  # stopped
+        drafting = Model(cite(f"{GOOD} [1].", (1, first, GOOD)), KeyboardInterrupt())
+        with pytest.raises(KeyboardInterrupt):  # the second: drafts, then stops at the Lead
+            run(None, replace(deps, model=drafting), saver=saver, thread_id="t1", resume=True)
+        used = time_used(saver, "t1")
+    # From its first checkpoint to its latest it spans the half second it sat stopped.
+    assert 0.0 < used < 0.5
+
+
+def test_a_run_going_on_in_another_process_is_neither_run_again_nor_picked_as_the_latest(store, tmp_path: Path) -> None:
+    from helpers import held_elsewhere
+    from verbatim.agents.graphs import latest_thread
+    from verbatim.agents.runtime import RunInProgress
+
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        deps = stopped_run(store, saver, "t1")
+        stopped_run(store, saver, "t2")
+        with held_elsewhere(saver, "t2"):  # as a process resuming it holds it
+            with pytest.raises(RunInProgress, match="run t2 is still going in another process"):
+                run(None, deps, saver=saver, thread_id="t2", resume=True)
+            assert latest_thread(saver) == "t1"
+            with held_elsewhere(saver, "t1"):
+                assert latest_thread(saver) is None
+        assert latest_thread(saver) == "t2"
+        outcome = run(None, replace(deps, model=Model(RuntimeError("down"))), saver=saver, thread_id="t2",
+                      resume=True)
+    assert outcome.status == ERROR  # held for its run, and let go after
+
+
+def test_stopped_runs_are_listed_newest_first_and_can_be_discarded(store, tmp_path: Path) -> None:
+    from helpers import held_elsewhere
+    from verbatim.agents.graphs import discard, stopped
+    from verbatim.agents.runtime import RunInProgress
+
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        assert stopped(saver) == []
+        stopped_run(store, saver, "t1")
+        stopped_run(store, saver, "t2")
+        with held_elsewhere(saver, "t2"):
+            listed = stopped(saver)
+            assert [(item.thread, item.question, item.calls, item.running, item.settings) for item in listed] == [
+                ("t2", QUESTION, 2, True, {"passages": 8, "deep": False}),
+                ("t1", QUESTION, 2, False, {"passages": 8, "deep": False})]
+            assert listed[0].saved >= listed[1].saved
+            with pytest.raises(RunInProgress, match="t2"):
+                discard(saver, "t2")
+        discard(saver, "t1")
+        assert [item.thread for item in stopped(saver)] == ["t2"]
+        assert saver.get_tuple({"configurable": {"thread_id": "t1"}}) is None
+        with pytest.raises(ValueError, match="no stopped run t1"):
+            discard(saver, "t1")
+
+
+def test_what_a_result_rests_on_is_its_returned_attempts_passages_or_else_the_opening_search(store) -> None:
+    from verbatim.agents.graphs import shown_passages
+
+    first, second = chunk_of(store, FIRST), chunk_of(store, SECOND)
+    scope = ScopedCorpus(store)
+    answered = run(QUESTION, Deps(scope=scope, embedder=Embedder(), search=SEARCH, model=Model(
+        "Machine translation results", f"NEXT: writer\nPASSAGES: {first}", cite(f"{GOOD} [1].", (1, first, GOOD)),
+        "FINAL: 1")))
+    assert [match.chunk.chunk_id for match in shown_passages(scope, answered)] == [first]
+    declined = run(QUESTION, Deps(scope=scope, embedder=Embedder(), search=SEARCH, model=Model(
+        "Machine translation results", "ABSTAIN: off topic")))
+    assert {match.chunk.chunk_id for match in shown_passages(scope, declined)} == {first, second}
+    failed = run(QUESTION, Deps(scope=scope, embedder=Embedder(), search=SEARCH, model=Model(RuntimeError("down"))))
+    assert failed.status == ERROR and shown_passages(scope, failed) == []

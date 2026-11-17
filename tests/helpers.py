@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+import threading
+from typing import Any
 
 from verbatim.arxiv import Paper
 from verbatim.chunking import extract_pdf_chunks
@@ -90,3 +94,34 @@ def corpus_with(
                 extract_pdf_chunks([record], extract_pages=lambda _, captured=pages: captured)
             )
     return corpus
+
+
+@contextmanager
+def held_elsewhere(saver: Any, thread_id: str) -> Iterator[None]:
+    """A run held as another process holds it: from a thread of its own, until the
+    block ends. A hold is the holder's alone, so a second thread is as far off as a
+    second process."""
+    from verbatim.agents.runtime import holding
+
+    taken, release, failed = threading.Event(), threading.Event(), []
+
+    def hold() -> None:
+        try:
+            with holding(saver, thread_id):
+                taken.set()
+                release.wait(60)
+        except BaseException as error:  # noqa: BLE001 - handed to the test
+            failed.append(error)
+            taken.set()
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    taken.wait(30)
+    if failed:
+        raise failed[0]
+    try:
+        yield
+    finally:
+        release.set()
+        holder.join(30)
+

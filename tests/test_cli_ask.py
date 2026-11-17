@@ -321,3 +321,144 @@ def test_the_image_keeps_every_data_path_on_its_volume() -> None:
     kept = re.findall(r'_path\("(VERBATIM_[A-Z_]+)", "data/', (root / "src/verbatim/config.py").read_text())
     assert "VERBATIM_CHECKPOINTS_PATH" in kept
     assert [name for name in kept if not image.get(name, "").startswith("/data/")] == []
+
+
+# -- M3b: stopped runs, listed and discarded; a run going on elsewhere ----------------------
+
+
+def stop(monkeypatch, corpus: Path, capsys) -> str:
+    """Ask, stopping at the writer as Ctrl-C would; returns the run's id."""
+    with pytest.raises(SystemExit):
+        ask(monkeypatch, corpus, Model("Machine translation results", "NEXT: writer", KeyboardInterrupt()),
+            QUESTION)
+    return capsys.readouterr().err.split("--resume ")[1].split("`")[0]
+
+
+def test_stopped_runs_are_listed_newest_first_and_discarded(corpus: Path, monkeypatch, capsys) -> None:
+    older, newer = stop(monkeypatch, corpus, capsys), stop(monkeypatch, corpus, capsys)
+    ask(monkeypatch, corpus, Model(), "--stopped")
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "2 stopped runs, the latest first; go on with one with `verbatim ask --resume RUN`"
+    assert [line.split()[0] for line in lines[1:]] == [newer, older]
+    assert lines[1].endswith(f"  2 model calls  {QUESTION}")
+    ask(monkeypatch, corpus, Model(), "--discard", older, newer)
+    assert capsys.readouterr().out.splitlines() == [f"discarded {older}", f"discarded {newer}"]
+    ask(monkeypatch, corpus, Model(), "--stopped")
+    assert capsys.readouterr().out == "no stopped runs\n"
+
+
+def test_a_stopped_run_on_another_corpus_says_which(corpus: Path, tmp_path: Path, monkeypatch, capsys) -> None:
+    import shutil
+
+    thread = stop(monkeypatch, corpus, capsys)
+    other = tmp_path / "other" / "corpus.db"
+    other.parent.mkdir()
+    shutil.copy(corpus, other)
+    monkeypatch.setattr("sys.argv", ["verbatim", "ask", "--stopped", "--state", str(other)])
+    cli()
+    [line] = capsys.readouterr().out.splitlines()[1:]
+    assert line.startswith(thread) and line.endswith(f"  (read {corpus.resolve()})")
+
+
+def test_a_run_still_going_elsewhere_is_neither_resumed_nor_discarded(corpus: Path, monkeypatch, capsys) -> None:
+    from helpers import held_elsewhere
+
+    thread = stop(monkeypatch, corpus, capsys)
+    with checkpoints(config.CHECKPOINTS_PATH) as saver, held_elsewhere(saver, thread):
+        for argv in (["--resume", thread], ["--discard", thread]):
+            with pytest.raises(SystemExit, match=f"error: run {thread} is still going in another process"):
+                ask(monkeypatch, corpus, Model(), *argv)
+        with pytest.raises(SystemExit, match="no stopped run to resume"):  # the latest passes it by
+            ask(monkeypatch, corpus, Model(), "--resume")
+        ask(monkeypatch, corpus, Model(), "--stopped")
+        assert "  still going  " in capsys.readouterr().out
+    assert [r["inputs"]["resumed"] for r in runs(corpus)] == [False]  # nothing refused was recorded
+
+
+@pytest.mark.parametrize(("argv", "says"), [
+    ([QUESTION, "--stopped"], "--stopped lists the stopped runs; drop the question"),
+    ([QUESTION, "--discard", "abc123"], "--discard removes stopped runs; drop the question"),
+    (["--stopped", "--resume"], "name one of --resume, --stopped and --discard"),
+    (["--discard", "abc123", "--resume"], "name one of --resume, --stopped and --discard"),
+    (["--stopped", "--deep"], "--deep has no effect with --stopped"),
+    (["--discard", "abc123", "--llm", "a-model"], "--llm has no effect with --discard"),
+    (["--discard", "abc123"], "no stopped run abc123"),
+])
+def test_listing_and_discarding_refuse_what_they_would_ignore(corpus: Path, monkeypatch, argv, says) -> None:
+    with pytest.raises(SystemExit, match=says):
+        ask(monkeypatch, corpus, Model(), *argv)
+
+
+def test_the_cli_says_how_a_run_is_asked_for_anyone_who_runs_one_as_it_does(corpus: Path, monkeypatch) -> None:
+    # The eval's v2 worker builds its settings this way rather than copying the defaults.
+    from verbatim.cli import ask_settings, build_parser
+
+    seen = asked(monkeypatch, corpus, "--llm", "a-model")
+    parsed = build_parser().parse_args(["ask", "--state", str(corpus), "--llm", "a-model"])
+    assert ask_settings(parsed) == seen["settings"]
+
+
+# -- the review of M3b -----------------------------------------------------------------------
+
+
+def test_two_resumes_at_once_leave_no_failed_run_on_record(corpus: Path, monkeypatch, capsys) -> None:
+    # Both looked before either held the run: one ran, and the other was recorded as a failed ask.
+    from helpers import held_elsewhere
+
+    thread = stop(monkeypatch, corpus, capsys)
+    monkeypatch.setattr("verbatim.agents.runtime.running", lambda saver, thread_id: False)
+    with checkpoints(config.CHECKPOINTS_PATH) as saver, held_elsewhere(saver, thread):
+        with pytest.raises(SystemExit, match=f"error: run {thread} is still going in another process"):
+            ask(monkeypatch, corpus, Model(), "--resume", thread)
+    assert [r["inputs"]["resumed"] for r in runs(corpus)] == [False]
+
+
+def test_a_resumed_run_says_which_run_and_question_it_goes_on_with(corpus: Path, monkeypatch, capsys) -> None:
+    first = chunk_of(corpus, FIRST)
+    thread = stop(monkeypatch, corpus, capsys)
+    ask(monkeypatch, corpus, Model(cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1"), "--resume")
+    assert f"going on with run {thread}: {QUESTION}" in capsys.readouterr().err
+
+
+def test_a_run_saved_before_runs_kept_their_corpus_says_so(corpus: Path, monkeypatch, capsys) -> None:
+    from test_ask_graph import Embedder as Stub
+    from verbatim.agents.scoped import ScopedCorpus
+
+    with CorpusStore(corpus) as store, checkpoints(config.CHECKPOINTS_PATH) as saver:
+        deps = graphs.Deps(scope=ScopedCorpus(store), embedder=Stub(), search={"limit": 8, **default_search_options()},
+                           model=Model("Machine translation results", "NEXT: writer", KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            graphs.run(QUESTION, deps, saver=saver, thread_id="old123", settings={"passages": 8})
+    with pytest.raises(SystemExit, match="run old123 was saved before runs kept the corpus they read"):
+        ask(monkeypatch, corpus, Model(), "--resume", "old123")
+    ask(monkeypatch, corpus, Model(), "--stopped")
+    assert capsys.readouterr().out.splitlines()[1].endswith(f"{QUESTION}  (corpus not recorded)")
+
+
+@pytest.fixture
+def kathmandu(monkeypatch):
+    """Local time five hours and three quarters from UTC, so it cannot pass for UTC."""
+    import time
+
+    monkeypatch.setenv("TZ", "Asia/Kathmandu")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def test_one_stopped_run_is_listed_in_the_singular_and_in_local_time(corpus: Path, monkeypatch, capsys,
+                                                                      kathmandu) -> None:
+    from zoneinfo import ZoneInfo
+
+    with pytest.raises(SystemExit):  # stopped at the Lead's first call: one model call made
+        ask(monkeypatch, corpus, Model("Machine translation results", KeyboardInterrupt()), QUESTION)
+    thread = capsys.readouterr().err.split("--resume ")[1].split("`")[0]
+    ask(monkeypatch, corpus, Model(), "--stopped")
+    lines = capsys.readouterr().out.splitlines()
+    with checkpoints(config.CHECKPOINTS_PATH) as saver:
+        [listed] = graphs.stopped(saver)
+    assert lines[0] == "1 stopped run, the latest first; go on with one with `verbatim ask --resume RUN`"
+    saved = listed.saved.astimezone(ZoneInfo("Asia/Kathmandu"))
+    assert lines[1] == f"{thread}  {saved:%Y-%m-%d %H:%M}  1 model call  {QUESTION}"
+

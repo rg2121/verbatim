@@ -147,7 +147,9 @@ paper); `--arxiv-id` answers from one paper, with no research. `--max-per-paper`
 caps passages per paper (default 3), `--no-rerank` skips the reranker, and these
 reach every search the team makes; `--llm` picks the Ollama model. A result that
 is not complete says so on its first line. A run stopped with Ctrl-C or a failure
-goes on with `ask --resume`, on the corpus it read.
+goes on with `ask --resume`, on the corpus it read; `ask --stopped` lists the
+stopped runs, and `ask --discard RUN` deletes one. A run another process is
+running is neither resumed nor deleted.
 
 **`report`** plans three to five section questions and answers each through the
 same verified path. `--agents` retries a section that fails verification with a

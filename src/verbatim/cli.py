@@ -158,7 +158,8 @@ BREADTH_HEADER = """\
 """
 
 
-def run() -> None:
+def build_parser() -> argparse.ArgumentParser:
+    """Every command and its flags; evals/v2_arms.py reads `ask`'s defaults here."""
     parser = argparse.ArgumentParser(
         description="A citation-checked literature assistant over a local arXiv corpus."
     )
@@ -676,6 +677,10 @@ def run() -> None:
         "--resume", nargs="?", const=LATEST_RUN, metavar="RUN",
         help="Go on with a run that was stopped short: its id, or the latest when left out",
     )
+    ask_parser.add_argument("--stopped", action="store_true",
+                            help="List the runs stopped short, which --resume goes on with")
+    ask_parser.add_argument("--discard", nargs="+", metavar="RUN",
+                            help="Delete stopped runs, by id, with everything saved for them")
 
     report_parser = subparsers.add_parser(
         "report", help="Write a sectioned literature review with verified citations"
@@ -755,6 +760,11 @@ def run() -> None:
     )
     chunk_parser.add_argument("--batch-size", type=int, default=config.CHUNK_BATCH_SIZE,
                               help="PDFs held in memory at once; bounds peak memory")
+    return parser
+
+
+def run() -> None:
+    parser = build_parser()
     args = parser.parse_args()
 
     if args.command == "fetch":
@@ -1739,7 +1749,7 @@ def run() -> None:
         for rank, match in enumerate(matches, start=1):
             print(format_match(rank, match, full=args.full))
     if args.command == "ask":
-        _ask(args, ask_parser)
+        _ask(args, parser)
 
     if args.command == "report":
         from verbatim.report import build_report, render_markdown
@@ -1926,29 +1936,49 @@ LATEST_RUN = "latest"  # `ask --resume` with no id: the run stopped last
 # with the corpus it read ("state"), on which alone it can be resumed.
 ASK_SETTINGS = ("passages", "arxiv_id", "model", "llm", "use_graph", "no_rerank", "use_compare",
                 "include_references", "no_subject_check", "max_per_paper", "deep", "plan", "tools")
+# What --resume, --stopped and --discard do, for refusing a question or a flag
+# one of them would ignore.
+ASK_ONLY = {"--resume": ("--resume goes on with a stopped run's own question",
+                         "a resumed run keeps the settings it was asked with"),
+            "--stopped": ("--stopped lists the stopped runs", "it only lists the stopped runs"),
+            "--discard": ("--discard removes stopped runs", "it only deletes stopped runs")}
+
+
+def ask_settings(args: argparse.Namespace) -> dict[str, Any]:
+    """How a run was asked, as plain values kept with its checkpoints: ask's
+    settings, and the corpus it reads, on which alone it can be resumed."""
+    return {name: getattr(args, name) for name in ASK_SETTINGS} | {"state": str(args.state.resolve())}
 
 
 def _ask(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """Answer a question through v2's team, or go on with a run stopped short.
+    """Answer a question through v2's team, go on with a run stopped short, or
+    list or delete the runs stopped short.
 
     Every result that is not complete says so first (I2), then the answer, its
     references and what it rests on, as v1 shows them, then which agents worked
     and what the run cost, from its ledger (I5).
     """
+    from contextlib import ExitStack
     from uuid import uuid4
 
     from verbatim.agents import graphs
-    from verbatim.agents.runtime import checkpoints
+    from verbatim.agents.runtime import RunInProgress, checkpoints, holding
     from verbatim.agents.scoped import ScopedCorpus
 
     if args.supervisor is not None:
         raise SystemExit("error: --supervisor is gone: v2 answers through one supervisor, its Lead. "
                          "Drop --supervisor.")
-    if args.resume is not None:
+    named = [flag for flag, given in (("--resume", args.resume is not None), ("--stopped", args.stopped),
+                                      ("--discard", args.discard is not None)) if given]
+    if len(named) > 1:
+        raise SystemExit("error: name one of --resume, --stopped and --discard")
+    if named:
+        mode = named[0]
+        no_question, no_flags = ASK_ONLY[mode]
         if args.question is not None:
-            raise SystemExit("error: --resume goes on with a stopped run's own question; drop the question.")
-        parsed, defaults = vars(args), vars(parser.parse_args([]))
-        _refuse_ignored("--resume", "a resumed run keeps the settings it was asked with", {
+            raise SystemExit(f"error: {no_question}; drop the question.")
+        parsed, defaults = vars(args), vars(parser.parse_args(["ask"]))
+        _refuse_ignored(mode, no_flags, {
             f"--{name.replace('_', '-')}": parsed[name] != defaults[name]
             for name in ASK_SETTINGS if name != "use_graph"} | {"--no-graph": not args.use_graph})
     elif args.question is None:
@@ -1958,7 +1988,14 @@ def _ask(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
             if given:
                 raise SystemExit(f"error: {flag} has no effect with --arxiv-id: a run kept to one "
                                  "paper does no research. Drop one of the two.")
-    with CorpusStore(args.state) as corpus, checkpoints(config.CHECKPOINTS_PATH) as saver:
+    if args.stopped:
+        _list_stopped(args.state)
+        return
+    if args.discard:
+        _discard_stopped(args.discard)
+        return
+    with (CorpusStore(args.state) as corpus, checkpoints(config.CHECKPOINTS_PATH) as saver,
+          ExitStack() as held):
         if args.resume is not None:
             thread = graphs.latest_thread(saver) if args.resume == LATEST_RUN else args.resume
             saved = graphs.saved_settings(saver, thread) if thread else None
@@ -1966,12 +2003,21 @@ def _ask(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
                 raise SystemExit("error: no stopped run to resume" if thread is None
                                  else f"error: no stopped run {thread}")
             question, settings = saved
-            if settings.get("state") != str(args.state.resolve()):
-                raise SystemExit(f"error: this run read {settings.get('state')}: resume it with "
-                                 f"--state {settings.get('state')}")
+            if "state" not in settings:
+                raise SystemExit(f"error: run {thread} was saved before runs kept the corpus they read, so "
+                                 f"it cannot be held to this one: delete it with `verbatim ask --discard {thread}`")
+            if settings["state"] != str(args.state.resolve()):
+                raise SystemExit(f"error: this run read {settings['state']}: resume it with "
+                                 f"--state {settings['state']}")
         else:
             thread, question = uuid4().hex[:12], args.question
-            settings = {name: getattr(args, name) for name in ASK_SETTINGS} | {"state": str(args.state.resolve())}
+            settings = ask_settings(args)
+        try:  # before anything is recorded: a run going on elsewhere is refused, not failed
+            held.enter_context(holding(saver, thread))
+        except RunInProgress as error:
+            raise SystemExit(f"error: {error}") from None
+        if args.resume is not None:
+            print(f"going on with run {thread}: {question}", file=sys.stderr)
         scope = ScopedCorpus(corpus)
         deps = graphs.ask_deps(settings, scope, FastEmbedEmbedder(model_name=settings["model"]),
                                RoleCompletion(settings["llm"]))
@@ -1984,10 +2030,8 @@ def _ask(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
             except KeyboardInterrupt:
                 print(f"\nstopped: go on with `verbatim ask --resume {thread}`", file=sys.stderr)
                 raise SystemExit(130) from None
-            drafts = {draft.number: draft for draft in outcome.state.get("drafts", [])}
-            shown = (drafts[outcome.returned].brief.passage_ids if outcome.returned in drafts
-                     else tuple(outcome.state.get("opening", [])))
-            matches = graphs.passages_for(scope, shown) if outcome.status != ERROR else []
+            drafts = outcome.state.get("drafts", [])
+            matches = graphs.shown_passages(scope, outcome)
             evidence = describe_evidence(corpus, question, matches, subject=outcome.state.get("subject"),
                                          closeness=outcome.state.get("closeness"))
             answer = outcome.answer
@@ -2001,6 +2045,42 @@ def _ask(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
                 # As v1 failed: recorded as a failure, and the command exits with it.
                 print(f"  the run is saved: go on with `verbatim ask --resume {thread}`", file=sys.stderr)
                 raise outcome.error
+
+
+def _list_stopped(state: Path) -> None:
+    """The runs stopped short, the latest first: id, when last saved, what they
+    spent, their question, and the corpus each read when it is not `state` (or
+    that it is not known, for a run saved before runs kept it)."""
+    from verbatim.agents import graphs
+    from verbatim.agents.runtime import checkpoints
+
+    with checkpoints(config.CHECKPOINTS_PATH) as saver:
+        found = graphs.stopped(saver)
+    if not found:
+        print("no stopped runs")
+        return
+    print(f"{len(found)} stopped run{'s' if len(found) != 1 else ''}, the latest first; "
+          "go on with one with `verbatim ask --resume RUN`")
+    here = str(state.resolve())
+    for item in found:
+        spent_so_far = "still going" if item.running else f"{item.calls} model call{'s' if item.calls != 1 else ''}"
+        read = item.settings.get("state")
+        print(f"{item.thread}  {item.saved.astimezone():%Y-%m-%d %H:%M}  {spent_so_far}  {item.question}"
+              + ("  (corpus not recorded)" if read is None else f"  (read {read})" if read != here else ""))
+
+
+def _discard_stopped(threads: Sequence[str]) -> None:
+    """Delete stopped runs; a run going on in another process is refused."""
+    from verbatim.agents import graphs
+    from verbatim.agents.runtime import RunInProgress, checkpoints
+
+    with checkpoints(config.CHECKPOINTS_PATH) as saver:
+        for thread in threads:
+            try:
+                graphs.discard(saver, thread)
+            except (RunInProgress, ValueError) as error:
+                raise SystemExit(f"error: {error}") from None
+            print(f"discarded {thread}")
 
 
 def _print_outcome(outcome: Any, evidence: Any) -> None:
