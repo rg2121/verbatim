@@ -344,15 +344,15 @@ def test_the_lead_can_give_the_writer_other_passages(store) -> None:
     assert second in writer_prompt and chunk_of(store, FIRST) not in writer_prompt
 
 
-def test_the_leads_turns_are_capped(store, monkeypatch) -> None:
-    from verbatim.agents import graphs
+def test_the_leads_turns_are_capped(store) -> None:
+    from verbatim.agents.graphs import MAX_LEAD_TURNS
 
     first = chunk_of(store, FIRST)
-    monkeypatch.setattr(graphs, "MAX_LEAD_TURNS", 2)
     looping = Model("Machine translation results", f"INSPECT: {first}", f"INSPECT: {first}")
-    outcome = ask(store, looping)
-    assert outcome.status == BUDGET_EXHAUSTED and "turns" in outcome.reason
+    outcome = ask(store, looping, max_turns=2)
+    assert outcome.status == BUDGET_EXHAUSTED and outcome.reason == "the Lead took its 2 turns"
     assert len(looping.calls) == 3
+    assert Deps(scope=None, embedder=None, model=None).max_turns == MAX_LEAD_TURNS == 12  # unless team sets it
 
 
 def test_a_lead_that_calls_no_model_is_capped_by_its_turns(store) -> None:
@@ -1058,7 +1058,7 @@ def test_a_rule_policy_reads_the_facts_the_lead_reads(store) -> None:
     class Recording:
         def decide(self, view, facts, refuse, ask):
             seen.append(facts)
-            return Next(("researcher",), brief="how dropout was applied") if len(seen) == 1 else Abstain("x")
+            return Next(("researcher",), briefs=("how dropout was applied",)) if len(seen) == 1 else Abstain("x")
 
     model = Model("Machine translation results", "CALL: search_chunks\nquery: dropout sub-layer", "DONE: found")
     deps = Deps(scope=ScopedCorpus(store), embedder=Embedder(), model=model, search={**SEARCH, "limit": 1},
@@ -1226,3 +1226,129 @@ def test_what_a_result_rests_on_is_its_returned_attempts_passages_or_else_the_op
     assert {match.chunk.chunk_id for match in shown_passages(scope, declined)} == {first, second}
     failed = run(QUESTION, Deps(scope=scope, embedder=Embedder(), search=SEARCH, model=Model(RuntimeError("down"))))
     assert failed.status == ERROR and shown_passages(scope, failed) == []
+
+
+# -- after the M3b trial: a plain ask writes first, and research steps are capped --------------
+
+
+def test_a_run_that_writes_first_offers_research_only_after_its_first_attempt(store) -> None:
+    declined = {"answer": "Not said.", "citations": []}  # an attempt, but not a clean one
+    model = Model("Machine translation results", "NEXT: researcher\nBRIEF: more on BLEU", "NEXT: writer",
+                  declined, "NEXT: researcher\nBRIEF: more on BLEU", "DONE: nothing more", "FINAL: 1")
+    outcome = ask(store, model, plain=True)
+    assert outcome.status == COMPLETE and outcome.returned == 1
+    assert ("STEPS YOU CAN QUEUE: writer, verifier; researcher and skeptic after the first attempt\n"
+            in model.calls[1][2])
+    assert "the writer goes first" in model.calls[2][2]  # the research it queued went back to it
+    assert "STEPS YOU CAN QUEUE: researcher, skeptic, writer, verifier\n" in model.calls[4][2]
+    assert [s.name for s in outcome.ledger if s.kind == "model"] == [
+        "describer", "lead", "lead", "writer", "lead", "researcher", "lead"]
+
+
+def test_with_nothing_to_write_from_a_run_that_writes_first_may_research_first(store) -> None:
+    model = Model("NEXT: researcher, writer\nBRIEF: find anything", "CALL: search_chunks\nquery: BLEU",
+                  "DONE: nothing found", "ABSTAIN: nothing in the corpus matches")
+    outcome = ask(store, model, hidden=[FIRST, SECOND], plain=True)
+    assert outcome.status == ABSTAINED
+    assert "STEPS YOU CAN QUEUE: researcher, skeptic, writer, verifier\n" in model.calls[0][2]
+
+
+@pytest.mark.parametrize("more", [
+    "NEXT: skeptic\nCLAIM: the model translates well",
+    "NEXT: writer",  # the third trial: the writer with no passages named, then
+    "INSPECT: {first}",  # INSPECT; both refused, it ended in a protocol failure
+    "NEXT: writer\nPASSAGES: {first}",
+])
+def test_once_an_attempt_is_clean_a_plain_ask_may_only_return_an_attempt_or_abstain(store, more: str) -> None:
+    first = chunk_of(store, FIRST)
+    model = Model("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)),
+                  more.format(first=first), "FINAL: 1")
+    outcome = ask(store, model, plain=True)
+    assert outcome.status == COMPLETE and outcome.returned == 1
+    assert model.calls[3][2].endswith("Research is over: attempt 1 may be returned and the check found nothing to "
+                                      "fix in it. Return it with FINAL: 1 if it answers the question, or ABSTAIN: "
+                                      "with the reason if it does not.\nStart your reply with one decision line: "
+                                      "FINAL: or ABSTAIN:.")
+    assert "research is over" in model.calls[4][2]  # what it asked for went back to it
+    assert [s.name for s in outcome.ledger if s.kind == "model"] == ["describer", "lead", "writer", "lead", "lead"]
+
+
+def test_nothing_queued_runs_after_a_clean_attempt_in_a_plain_ask(store) -> None:
+    first = chunk_of(store, FIRST)
+    clean = cite(f"{GOOD} [1].", (1, first, GOOD))
+    for queued in ("NEXT: writer, verifier", "NEXT: writer, writer"):
+        model = Model("Machine translation results", queued, clean, "FINAL: 1")
+        outcome = ask(store, model, plain=True)
+        assert outcome.status == COMPLETE and outcome.returned == 1
+        assert [s.name for s in outcome.ledger if s.kind == "model"] == ["describer", "lead", "writer", "lead"]
+    # Where the rule does not hold (ask --plan, --tools, --deep), the queue runs on.
+    model = Model("Machine translation results", "NEXT: writer, verifier", clean, "NEXT: done", "FINAL: 1")
+    outcome = ask(store, model)
+    assert outcome.status == COMPLETE
+    assert [s.name for s in outcome.ledger if s.kind == "model"] == ["describer", "lead", "writer", "verifier", "lead"]
+    # An attempt with something to fix leaves the queue as it was: the second writer runs.
+    declined = {"answer": "Not said.", "citations": []}
+    model = Model("Machine translation results", "NEXT: writer, writer", declined, clean, "FINAL: 2")
+    outcome = ask(store, model, plain=True)
+    assert outcome.status == COMPLETE and outcome.returned == 2
+    assert [s.name for s in outcome.ledger if s.kind == "model"] == ["describer", "lead", "writer", "writer", "lead"]
+
+
+def test_a_research_step_makes_at_most_five_model_calls(store) -> None:
+    # The M3b review: one took six, where the Lead is told up to five; each of its turns was asked twice.
+    from verbatim.agents.contract import RESEARCH_CALLS
+
+    model = Model("Machine translation results", "NEXT: researcher\nBRIEF: more on BLEU",
+                  "Let me think.", "CALL: search_chunks\nquery: BLEU",
+                  "Let me think.", "CALL: search_chunks\nquery: dropout",
+                  "Let me think.", "ABSTAIN: nothing more")
+    outcome = ask(store, model)
+    assert outcome.status == ABSTAINED
+    researcher = [step for step in outcome.ledger if step.kind == "model" and step.name == "researcher"]
+    assert len(researcher) == RESEARCH_CALLS == 5
+    assert '<note from="researcher">' in model.calls[-1][2]  # it said it met its limits
+
+
+# -- M4: a queue of research steps, each on a line of its own ----------------------------------
+
+
+def test_each_research_step_queued_works_on_its_own_brief_or_claim(store) -> None:
+    model = Model("Machine translation results",
+                  "NEXT: researcher, researcher, skeptic\nBRIEF: the BLEU score\nBRIEF: the dropout rate\n"
+                  "CLAIM: it translates well", "DONE: the score", "DONE: the rate", "DONE: nothing against it",
+                  "ABSTAIN: enough")
+    outcome = ask(store, model)
+    assert outcome.status == ABSTAINED
+    assert [s.name for s in outcome.ledger if s.kind == "model"] == [
+        "describer", "lead", "researcher", "researcher", "skeptic", "lead"]
+    tasks = [line for call in model.calls[2:5] for line in call[2].splitlines() if line.startswith("YOUR TASK:")]
+    assert tasks == ["YOUR TASK: the BLEU score", "YOUR TASK: the dropout rate", "YOUR TASK: it translates well"]
+    notes = model.calls[5][2]
+    assert notes.index("the score") < notes.index("the rate") < notes.index("nothing against it")
+
+
+def test_what_each_research_step_found_is_counted_from_the_board() -> None:
+    from verbatim.agents.graphs import research_found
+    from verbatim.agents.state import Evidence, Found, Note
+
+    def way(agent: str, task: str) -> Found:
+        return Found(round=1, task=task, query="q", rank=1, agent=agent)
+
+    board = [Evidence("a", "p1", (way("opening", ""), way("researcher", "x"))), Evidence("b", "p1", (way("researcher", "x"),)),
+             Evidence("c", "p2", (way("skeptic", "y"),)), Evidence("d", "p2", (way("skeptic", "x"),))]
+    notes = [Note(("1",), "researcher", "found two", task="x"), Note(("2",), "skeptic", "found one", task="y"),
+             Note(("3",), "researcher", "found nothing", task="z"), Note(("4",), "researcher", "again", task="x"),
+             Note(("5",), "writer", "its write could not be read")]
+    # In the order the steps ran; a brief researched again once; a step that found nothing too.
+    assert research_found(notes, board) == [("researcher", "x", 2), ("skeptic", "y", 1), ("researcher", "z", 0)]
+
+
+def test_langgraphs_recursion_limit_grows_with_the_leads_turns(store, monkeypatch) -> None:
+    # team --max-steps can give the Lead more turns than RECURSION_LIMIT was set for.
+    from verbatim.agents import graphs
+
+    first = chunk_of(store, FIRST)
+    monkeypatch.setattr(graphs, "RECURSION_LIMIT", 3)
+    replies = ("Machine translation results", *[f"INSPECT: {first}"] * 3, "ABSTAIN: enough")
+    outcome = ask(store, Model(*replies), max_turns=4)
+    assert outcome.status == ABSTAINED

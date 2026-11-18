@@ -137,14 +137,15 @@ class Attempt(Record):
 
 @dataclass(frozen=True)
 class Next(Record):
-    """Take these steps in order. `brief` says what a researcher must find, and
-    `claim` what a skeptic must test; `passages` are a writer step's passages,
-    the board's first when empty (graphs.writer_default)."""
+    """Take these steps in order. `briefs` say what each researcher must find,
+    and `claims` what each skeptic must test, in the order they are queued
+    (contract.skeptic_claims); `passages` are a writer step's passages, the
+    board's first when empty (graphs.writer_default)."""
 
     steps: tuple[str, ...]
-    brief: str = ""
+    briefs: tuple[str, ...] = ()
     passages: tuple[str, ...] = ()
-    claim: str = ""
+    claims: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -267,11 +268,13 @@ class Turn(Record):
 @dataclass(frozen=True)
 class Note(Record):
     """What an agent says for the Lead, under its own name: one of the NOTES,
-    never a fact. `at` is where it was written."""
+    never a fact. `at` is where it was written; `task` is a research step's
+    brief or claim, so code can count what that step found."""
 
     at: tuple[int | str, ...]
     agent: str
     text: str
+    task: str = ""
 
     @property
     def key(self) -> tuple[int | str, ...]:

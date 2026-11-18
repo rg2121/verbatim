@@ -59,11 +59,15 @@ from verbatim.agents.contract import (
     ERROR,
     PROTOCOL_FAILURE,
     LEAD_STEPS,
+    MAX_QUEUE,
+    RESEARCH_CALLS,
     RESEARCH_MIN,
     RESEARCH_STEPS,
     TERMINAL_STATES,
+    clean_attempts,
     first_by_rank,
     lead_action_refused,
+    skeptic_claims,
     tally,
 )
 from verbatim.agents.lead import AgentPolicy, LeadFacts, LeadPolicy, lead_view
@@ -86,6 +90,7 @@ from verbatim.agents.runtime import (
 from verbatim.agents.scoped import ScopedCorpus
 from verbatim.agents.state import (
     Abstain,
+    Allowance,
     CitationRecord,
     Draft,
     Evidence,
@@ -109,8 +114,9 @@ from verbatim.reflection import passage_texts
 from verbatim.retrieval import default_search_options, question_shape
 
 STEPS = LEAD_STEPS  # researcher, skeptic, writer, verifier
-MAX_LEAD_TURNS = 12  # a step cap: past it the run ends budget_exhausted
+MAX_LEAD_TURNS = 12  # a step cap: past it the run ends budget_exhausted (team --max-steps sets its own)
 RECURSION_LIMIT = 200  # LangGraph's own, set past anything MAX_LEAD_TURNS allows
+SUPERSTEPS_PER_TURN = 10  # a Lead turn, its queue, and a step's retries: what one turn can take
 WRITER_PASSAGES = 12  # v1's team writes its answer from at most 12 passages (team.write_final)
 BOARD_OTHERS = 12  # passages the Lead reads beyond the writer's and those cited: about 120 tokens each
 RESEARCH_KEEPS = 3  # calls research leaves for an answer after it: a Lead turn, the Writer, a Lead turn
@@ -141,6 +147,13 @@ class Deps:
     steps: tuple[str, ...] = LEAD_STEPS
     instructions: tuple[str, ...] = ()
     sink: list[Step] | None = None
+    max_turns: int = MAX_LEAD_TURNS  # the Lead's turns: a step cap (team --max-steps)
+    needs: int | None = None  # passages a part wants, for each research brief (team --needs)
+    # A plain ask (not --plan, --tools or --deep), after the M3b trial and its re-trials:
+    # it writes from the opening search before it researches, and once an attempt may
+    # be returned with nothing to fix, the Lead may only return an attempt or abstain
+    # (contract.lead_action_refused), and nothing it queued runs after that attempt.
+    plain: bool = False
 
 
 # How v1's ask flags map to a run (plan: "How v1 flags map to v2"). The budgets
@@ -154,6 +167,15 @@ TOOLS_INSTRUCTION = ("The catalogue may answer this better than passages: a rese
                      "recent papers (list_papers) or look a named paper up (get_paper).")  # ask --tools
 ONE_PAPER_INSTRUCTION = ("Answer from paper {arxiv_id} alone: every passage on the board is from it, "
                          "and there is no research step.")  # ask --arxiv-id
+# `verbatim team` (M4): v1's team planned at most --tasks tasks, searched each and
+# searched against it, and wanted --needs passages a task; --max-steps capped its board's
+# steps, as it caps the Lead's turns here. It researches first, on ask --deep's budget.
+TEAM_BUDGET = DEEP_BUDGET
+TEAM_INSTRUCTION = ("Split the question into the parts that must be established before it can be answered, "
+                    "at most {tasks}. Queue a researcher for each part, each with a BRIEF line of its own, and "
+                    "a skeptic with a CLAIM line for the part that most needs testing (a NEXT line holds at "
+                    f"most {MAX_QUEUE} steps). A part is established once research has found at least {{needs}} "
+                    "passages for it. Then the writer answers the whole question.")
 
 
 def ask_deps(settings: Mapping[str, Any], scope: ScopedCorpus, embedder: Any, model: Any) -> Deps:
@@ -166,18 +188,23 @@ def ask_deps(settings: Mapping[str, Any], scope: ScopedCorpus, embedder: Any, mo
     if settings["no_rerank"]:
         ranking["reranker"] = None
     one_paper = settings.get("arxiv_id")
+    team = settings.get("team")  # a team run's --tasks, --needs and --max-steps
     instructions = [*([PLAN_INSTRUCTION] if settings["plan"] else []),
                     *([TOOLS_INSTRUCTION] if settings["tools"] else []),
-                    *([ONE_PAPER_INSTRUCTION.format(arxiv_id=one_paper)] if one_paper else [])]
+                    *([ONE_PAPER_INSTRUCTION.format(arxiv_id=one_paper)] if one_paper else []),
+                    *([TEAM_INSTRUCTION.format(tasks=team["tasks"], needs=team["needs"])] if team else [])]
     return Deps(scope=scope, embedder=embedder, model=model,
                 search={"limit": settings["passages"], "arxiv_id": one_paper,
                         "max_per_paper": settings["max_per_paper"],
                         "include_references": settings["include_references"], **ranking},
                 retrieval={**ranking, "include_references": settings["include_references"]},
                 subject_check=not settings["no_subject_check"],
-                budget=DEEP_BUDGET if settings["deep"] else ASK_BUDGET,
+                budget=TEAM_BUDGET if team else DEEP_BUDGET if settings["deep"] else ASK_BUDGET,
                 steps=("writer", "verifier") if one_paper else LEAD_STEPS,
-                instructions=tuple(instructions))
+                instructions=tuple(instructions),
+                max_turns=team["max_steps"] if team else MAX_LEAD_TURNS,
+                needs=team["needs"] if team else None,
+                plain=not (settings["plan"] or settings["tools"] or settings["deep"] or team))
 
 
 class AskState(TypedDict, total=False):
@@ -191,8 +218,8 @@ class AskState(TypedDict, total=False):
     ledger: Annotated[list[Step], ledger_append]
     notes: Annotated[list[Note], keyed_append]
     queue: list[str]  # the steps the Lead queued and not yet taken
-    brief: str  # what the Lead's queued researcher must find
-    claim: str  # what the Lead's queued skeptic must test
+    briefs: list[str]  # what each researcher still queued must find, in order
+    claims: list[str]  # what each skeptic still queued must test, in order
     passages: list[str]  # the Lead's PASSAGES for the next writer step
     repair: WriterBrief | None  # a repair the Verifier asked for, for the next writer step
     inspected: list[str]
@@ -241,6 +268,18 @@ def writer_default(opening: Sequence[str], board: Sequence[Evidence]) -> tuple[s
     held = set(opening)
     found = [chunk_id for chunk_id in board_order(board) if chunk_id not in held]
     return (*opening, *found[:max(WRITER_PASSAGES - len(opening), 0)])
+
+
+def research_found(notes: Sequence[Note], board: Sequence[Evidence]) -> list[tuple[str, str, int]]:
+    """Each research step's brief, in the order the steps ran, with how many
+    passages on the board that step found; a brief researched again is counted
+    once, with whatever either found."""
+    found: dict[tuple[str, str], int] = {}
+    for note in notes:
+        if note.task:  # only a research step's note names a task
+            step = (note.agent, note.task)
+            found[step] = sum(any((way.agent, way.task) == step for way in evidence.found) for evidence in board)
+    return [(agent, task, count) for (agent, task), count in found.items()]
 
 
 def board_shown(board: Sequence[Evidence], default: Sequence[str], cited: Collection[str]) -> list[str]:
@@ -326,8 +365,8 @@ def lead(state: AskState, runtime: Runtime[Deps]) -> Command:
     deps = runtime.context
     ledger = state.get("ledger", [])
     turns = sum(step.kind == DECISION for step in ledger)
-    if turns >= MAX_LEAD_TURNS:
-        return _finish(BUDGET_EXHAUSTED, {}, f"the Lead took its {MAX_LEAD_TURNS} turns")
+    if turns >= deps.max_turns:
+        return _finish(BUDGET_EXHAUSTED, {}, f"the Lead took its {deps.max_turns} turns")
     drafts = state.get("drafts", [])
     board = state.get("board", [])
     left = _attempts_left(deps, drafts)
@@ -335,9 +374,14 @@ def lead(state: AskState, runtime: Runtime[Deps]) -> Command:
     citations = state.get("citations", [])
     listed = board_shown(board, default, {record.chunk_id for record in citations})
     research = _research_calls(deps, ledger, after=1) if set(deps.steps) & set(RESEARCH_STEPS) else None
-    # Research the budget cannot run is not on offer; the contract says why, if asked for.
-    offered = (deps.steps if research is None or research >= RESEARCH_MIN
-               else tuple(step for step in deps.steps if step not in RESEARCH_STEPS))
+    # Research the budget cannot run is not on offer, nor, in a run that writes first,
+    # before the first attempt; the contract says why, if asked for.
+    affordable = research is None or research >= RESEARCH_MIN
+    attempts = [draft.attempt for draft in drafts]
+    first = deps.plain and not drafts and bool(board)
+    done = clean_attempts(attempts) if deps.plain else ()  # once one is clean: FINAL or ABSTAIN
+    offered = tuple(step for step in deps.steps if step not in RESEARCH_STEPS or (affordable and not first))
+    later = tuple(step for step in deps.steps if step in RESEARCH_STEPS and affordable and first)
     meter = _meter(deps, deps.model.for_role("lead"), ledger, "lead")
     view = lead_view(
         state["question"], subject=state.get("subject"), closeness=state.get("closeness"),
@@ -347,15 +391,17 @@ def lead(state: AskState, runtime: Runtime[Deps]) -> Command:
         writer_default=len(default), hidden=len(board) - len(listed),
         answers={draft.number: _shown(deps.scope, draft, citations).text for draft in drafts},
         instructions=deps.instructions, shape=question_shape(state["question"]),
-        last_call=_calls_left(deps, ledger) == 1 and bool(drafts))
+        last_call=_calls_left(deps, ledger) == 1 and bool(drafts), later=later,
+        research_over=done[0] if done else None, research=research_found(state.get("notes", []), board),
+        needs=deps.needs)
     ids = {evidence.chunk_id for evidence in board}
-    attempts = [draft.attempt for draft in drafts]
     facts = LeadFacts(question=state["question"], board=tuple(board_order(board)), writer_default=default,
                       attempts=tuple(attempts), subject=state.get("subject"), closeness=state.get("closeness"))
     try:
         action = deps.policy.decide(view, facts, lambda action: lead_action_refused(
             action, board=ids, attempts=attempts, steps=deps.steps, attempts_left=left,
-            research_calls=_research_calls(deps, [*ledger, *meter.steps])), meter.complete_text)
+            research_calls=_research_calls(deps, [*ledger, *meter.steps]), plain=deps.plain),
+            meter.complete_text)
     except OutOfBudget as stop:
         return _finish(BUDGET_EXHAUSTED, {"ledger": meter.steps}, _out_of(deps, [*ledger, *meter.steps], stop))
     decided = Step(key=(*meter.at, len(meter.steps)), kind=DECISION, name="lead")
@@ -366,8 +412,8 @@ def lead(state: AskState, runtime: Runtime[Deps]) -> Command:
         return _finish(PROTOCOL_FAILURE, update, "the Lead's replies could not be used, twice")
     if isinstance(action, Next):
         return Command(goto=action.steps[0], update={
-            **update, "queue": list(action.steps), "brief": action.brief, "claim": action.claim,
-            "passages": list(action.passages)})
+            **update, "queue": list(action.steps), "briefs": list(action.briefs),
+            "claims": list(skeptic_claims(action)), "passages": list(action.passages)})
     if isinstance(action, Inspect):
         return Command(goto="lead", update={**update, "inspected": list(action.ids)})
     if isinstance(action, Final):
@@ -407,6 +453,8 @@ def writer(state: AskState, runtime: Runtime[Deps]) -> Command:
     checked = check(number, brief, payload, matches, papers)
     update.update(drafts=[checked.draft], citations=list(checked.records))
     get_stream_writer()({"event": "drafted", "attempt": number})
+    if deps.plain and clean_attempts([*(draft.attempt for draft in drafts), checked.draft.attempt]):
+        return Command(goto="lead", update={**update, "queue": []})  # nothing queued runs after a clean one
     # The Verifier follows where a repair could: an attempt left, and the calls for
     # it, the repair and the Lead's turn after.
     calls = _calls_left(deps, [*state.get("ledger", []), *meter.steps])
@@ -463,7 +511,8 @@ def researching(spec: AgentSpec) -> Any:
     task from the Lead (spec.brief_from) and a summary of what the board holds:
     what it finds goes on the board, and its last word to the Lead as a note. It
     may spend what the run has left less RESEARCH_KEEPS calls, so an answer can
-    still be written after it. An agent that met its limits says so in that note:
+    still be written after it, and at most RESEARCH_CALLS, as the Lead is told a
+    research step costs. An agent that met its limits says so in that note:
     whether the run can go on is the next metered call's to say. One whose
     replies could not be used hands the run back to the Lead."""
     agent = build_agent(spec)
@@ -472,26 +521,32 @@ def researching(spec: AgentSpec) -> Any:
         deps = runtime.context
         queue = list(state.get("queue", []))[1:]
         at = list(position())
-        task = state.get(spec.brief_from) or state.get("brief", "")  # type: ignore[misc]
+        pending = list(state.get(spec.brief_from) or [])  # type: ignore[misc]
+        task = pending[0] if pending else ""
         # Kept back: an answer's calls, and the calls each research step queued after it needs.
         keep = RESEARCH_KEEPS + RESEARCH_MIN * sum(step in RESEARCH_STEPS for step in queue)
         out = agent.invoke({"question": state["question"], "brief": task,
                             "known": _known(state.get("board", [])), "at": at,
-                            "allowance": shares(deps.budget, state.get("ledger", []), 1,
-                                                keep_calls=keep)[0],
+                            "allowance": _capped(shares(deps.budget, state.get("ledger", []), 1,
+                                                        keep_calls=keep)[0]),
                             "turns": [], "board": [], "ledger": []})
         update: dict[str, Any] = {"board": out.get("board", []), "ledger": out.get("ledger", []),
-                                  "queue": queue}
+                                  "queue": queue, spec.brief_from: pending[1:]}
         if out["status"] == PROTOCOL:
             update.update(queue=[], notes=[Note(at=(*at, 0), agent=spec.name,
-                                                 text="its replies could not be used, twice")])
+                                                 text="its replies could not be used, twice", task=task)])
             return Command(goto="lead", update=update)
-        update["notes"] = [Note(at=(*at, 0), agent=spec.name, text=out.get("note", ""))]
+        update["notes"] = [Note(at=(*at, 0), agent=spec.name, text=out.get("note", ""), task=task)]
         get_stream_writer()({"event": "researched", "agent": spec.name,
                              "passages": len(out.get("board", []))})
         return Command(goto=_next(queue), update=update)
 
     return node
+
+
+def _capped(share: Allowance) -> Allowance:
+    """A research step's share, at most RESEARCH_CALLS model calls."""
+    return replace(share, calls=RESEARCH_CALLS if share.calls is None else min(share.calls, RESEARCH_CALLS))
 
 
 def finalize(state: AskState, runtime: Runtime[Deps]) -> dict[str, Any]:
@@ -615,7 +670,8 @@ def run(question: str | None, deps: Deps, *, saver: Any = None, thread_id: str =
     checkpoints names the session that wrote it, so its time is counted session
     by session."""
     config: dict[str, Any] = {"configurable": {"thread_id": thread_id},
-                              "recursion_limit": RECURSION_LIMIT, "metadata": {SESSION: time.time()}}
+                              "recursion_limit": max(RECURSION_LIMIT, SUPERSTEPS_PER_TURN * deps.max_turns),
+                              "metadata": {SESSION: time.time()}}
     with holding(saver, thread_id) if saver is not None else nullcontext():
         options: dict[str, Any] = {}
         used = 0.0

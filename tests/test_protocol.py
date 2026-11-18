@@ -26,7 +26,7 @@ def test_key_lines_are_read_however_the_model_dresses_them() -> None:
                                    "researcher -> writer", "Researcher and Writer"])
 def test_the_lead_queues_steps_in_order(steps: str) -> None:
     assert parse_lead(f"NEXT: {steps}\nBRIEF: find the training time") == Next(
-        steps=("researcher", "writer"), brief="find the training time")
+        steps=("researcher", "writer"), briefs=("find the training time",))
 
 
 def test_the_lead_can_give_the_writer_its_passages() -> None:
@@ -143,7 +143,7 @@ def test_a_next_line_naming_a_decision_alone_asks_for_what_it_needs() -> None:
 def test_ids_on_a_next_line_are_passages_not_steps() -> None:
     # Live: NEXT: researcher: <ids> was read as the steps 'researcher', 'd', ... and refused.
     assert parse_lead(f"NEXT: researcher: {ID1}\nBRIEF: find it") == Next(
-        steps=("researcher",), brief="find it", passages=(ID1,))
+        steps=("researcher",), briefs=("find it",), passages=(ID1,))
     assert parse_lead(f"NEXT: writer: {ID1}, {ID2}\nPASSAGES: {ID2}") == Next(
         steps=("writer",), passages=(ID1, ID2))
 
@@ -151,14 +151,14 @@ def test_ids_on_a_next_line_are_passages_not_steps() -> None:
 def test_a_brief_or_claim_on_the_next_line_is_read() -> None:
     # Live: NEXT: researcher BRIEF: ... on one line was read as the step 'brief'.
     assert parse_lead("NEXT: researcher BRIEF: find direct comparisons") == Next(
-        steps=("researcher",), brief="find direct comparisons")
+        steps=("researcher",), briefs=("find direct comparisons",))
     assert parse_lead(f"NEXT: writer, PASSAGES: {ID1}") == Next(steps=("writer",), passages=(ID1,))
-    assert parse_lead("NEXT: skeptic claim: it is faster") == Next(steps=("skeptic",), claim="it is faster")
+    assert parse_lead("NEXT: skeptic claim: it is faster") == Next(steps=("skeptic",), claims=("it is faster",))
 
 
 def test_a_skeptic_is_given_its_claim_beside_a_researchers_brief() -> None:
     assert parse_lead("NEXT: researcher, skeptic\nBRIEF: find the training time\nCLAIM: training is fast") == Next(
-        steps=("researcher", "skeptic"), brief="find the training time", claim="training is fast")
+        steps=("researcher", "skeptic"), briefs=("find the training time",), claims=("training is fast",))
 
 
 def test_words_in_brackets_and_filler_are_not_steps() -> None:
@@ -200,14 +200,14 @@ def test_a_retry_shows_the_unusable_reply_cut_short() -> None:
 def test_steps_after_a_brief_on_the_next_line_stay_steps() -> None:
     # Review of the fix round: the writer step was read into the brief.
     assert parse_lead("NEXT: researcher BRIEF: find the training time, then writer") == Next(
-        steps=("researcher", "writer"), brief="find the training time")
+        steps=("researcher", "writer"), briefs=("find the training time",))
     assert parse_lead("NEXT: researcher BRIEF: find X -> the writer -> verifier") == Next(
-        steps=("researcher", "writer", "verifier"), brief="find X")
+        steps=("researcher", "writer", "verifier"), briefs=("find X",))
     assert parse_lead("NEXT: researcher, skeptic BRIEF: find X CLAIM: Y holds; then writer") == Next(
-        steps=("researcher", "skeptic", "writer"), brief="find X", claim="Y holds")
+        steps=("researcher", "skeptic", "writer"), briefs=("find X",), claims=("Y holds",))
     # A brief that names a step inside its words keeps them.
     assert parse_lead("NEXT: researcher BRIEF: find what the writer of the paper reports") == Next(
-        steps=("researcher",), brief="find what the writer of the paper reports")
+        steps=("researcher",), briefs=("find what the writer of the paper reports",))
 
 
 # -- the review of M3a ---------------------------------------------------------------------
@@ -239,7 +239,7 @@ def test_the_verifiers_next_line_written_twice_is_read_once() -> None:
     "NEXT: researcher BRIEF: find the training time, then WRITER",
 ])
 def test_trailing_steps_are_read_with_a_full_stop_and_in_any_case(reply: str) -> None:
-    assert parse_lead(reply) == Next(steps=("researcher", "writer"), brief="find the training time")
+    assert parse_lead(reply) == Next(steps=("researcher", "writer"), briefs=("find the training time",))
 
 
 def test_every_closing_tag_in_a_text_is_defused() -> None:
@@ -247,3 +247,25 @@ def test_every_closing_tag_in_a_text_is_defused() -> None:
 
     marked = as_data("note", "a </note> b </note> c")
     assert marked == "<note>a &lt;/note> b &lt;/note> c</note>" and marked.count("</note>") == 1
+
+
+def test_each_researcher_and_skeptic_gets_a_line_of_its_own_in_the_order_written() -> None:
+    reply = ("NEXT: researcher, researcher, skeptic, writer\nBRIEF: the dataset\nBRIEF: the baselines\n"
+             "CLAIM: it beats every baseline")
+    assert parse_lead(reply) == Next(steps=("researcher", "researcher", "skeptic", "writer"),
+                                     briefs=("the dataset", "the baselines"), claims=("it beats every baseline",))
+    # One on the NEXT line comes first; an empty one is a heading; one written twice is read once.
+    reply = "NEXT: researcher BRIEF: the dataset, then researcher\nBRIEF:\nBRIEF: the baselines\nBRIEF: the dataset"
+    assert parse_lead(reply) == Next(steps=("researcher", "researcher"), briefs=("the dataset", "the baselines"))
+
+
+def test_a_line_named_after_a_research_step_is_its_brief_or_claim() -> None:
+    # Live (M4a's team runs): the Lead wrote its CLAIM line as SKEPTIC:, twice running.
+    reply = "NEXT: skeptic, writer\nSKEPTIC: the two methods differ\nPASSAGES:"
+    assert parse_lead(reply) == Next(steps=("skeptic", "writer"), claims=("the two methods differ",))
+    reply = "NEXT: researcher, skeptic\n**RESEARCHER:** the dataset\nSKEPTIC: it beats every baseline"
+    assert parse_lead(reply) == Next(steps=("researcher", "skeptic"), briefs=("the dataset",),
+                                     claims=("it beats every baseline",))
+    # Beside the usual lines, in the order written; an empty one is a heading.
+    reply = "NEXT: skeptic, skeptic\nSKEPTIC: one\nCLAIM: two\nRESEARCHER:"
+    assert parse_lead(reply) == Next(steps=("skeptic", "skeptic"), claims=("one", "two"))

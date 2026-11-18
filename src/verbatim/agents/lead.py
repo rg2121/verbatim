@@ -27,6 +27,7 @@ from verbatim.agents.contract import (
     KEEP_UNVERIFIED,
     PASSED,
     REPAIR,
+    nothing_to_fix,
     return_refused,
 )
 from verbatim.agents.protocol import ProtocolError, ask_twice, parse_lead
@@ -88,7 +89,9 @@ def lead_view(question: str, *, subject: str | None, closeness: float | None,
               records: Sequence[CitationRecord], inspected: Sequence[Mapping[str, Any]],
               notes: Sequence[Note], limits: str, steps: Sequence[str], writer_default: int = 0,
               answers: Mapping[int, str] | None = None, hidden: int = 0,
-              instructions: Sequence[str] = (), shape: str | None = None, last_call: bool = False) -> str:
+              instructions: Sequence[str] = (), shape: str | None = None, last_call: bool = False,
+              later: Sequence[str] = (), research_over: int | None = None,
+              research: Sequence[tuple[str, str, int]] = (), needs: int | None = None) -> str:
     """What the Lead reads before each decision. `board` and `inspected` are
     passage rows (tools.passage_rows), the board's in the order found, each with
     how it was found; the writer's default passages are the first
@@ -97,7 +100,11 @@ def lead_view(question: str, *, subject: str | None, closeness: float | None,
     shown. Passages, answers and notes are each marked as data (I7).
     `instructions` are what the asker asked of the run (ask --plan, --tools),
     and `shape` the question's shape by v1's rule, a hint. `last_call` says this
-    decision is the run's last model call."""
+    decision is the run's last model call. `later` are research steps a plain ask
+    offers once its first attempt is written, and `research_over` the clean attempt
+    that leaves it only FINAL or ABSTAIN (contract.lead_action_refused). `research`
+    is each research step's brief with how many passages it found
+    (graphs.research_found), and `needs` the passages a part wants (team --needs)."""
     shown = [f"QUESTION: {question}", *(f"ASKED OF YOU: {line}" for line in instructions),
              "", "FACTS (computed by code):"]
     if shape in SHAPES:
@@ -125,6 +132,12 @@ def lead_view(question: str, *, subject: str | None, closeness: float | None,
     shown.append(f"Unless a PASSAGES line names others, the writer gets the first {writer_default} "
                  "passages listed." if board else
                  "There are no passages yet: a writer step needs research before it.")
+    if research:
+        shown += ["", "RESEARCH (each step's brief, and the passages on the board it found):"]
+        for agent, task, count in research:
+            short = (f"; fewer than the {needs} a part wants" if needs is not None and agent == "researcher"
+                     and count < needs else "")
+            shown.append(f'- {agent}, "{task}": {_count(count, "passage")}{short}')
     attempts = [draft.attempt for draft in drafts]
     shown += ["", "ATTEMPTS (counted as shown, after the verifier's decisions):" if drafts
               else "ATTEMPTS: none yet"]
@@ -132,8 +145,7 @@ def lead_view(question: str, *, subject: str | None, closeness: float | None,
         tally = draft.tally
         made = f"repair of attempt {draft.revises}" if draft.revises is not None else "draft"
         why = return_refused(draft.number, attempts)
-        clean = ("; the check found nothing to fix in it"
-                 if why is None and tally.verified and not (tally.failed or tally.unbacked or tally.uncited)
+        clean = ("; the check found nothing to fix in it" if why is None and nothing_to_fix(tally)
                  else "; it has no verified citation" if not tally.verified else "")
         shown.append(f"- attempt {draft.number} ({made}): {_count(tally.verified, 'verified citation')}, "
                      f"{_count(tally.failed, 'failed check')}, {_count(tally.unbacked, 'unbacked sentence')}, "
@@ -146,14 +158,22 @@ def lead_view(question: str, *, subject: str | None, closeness: float | None,
         shown += [as_data("passage", row["text"], id=row["chunk_id"]) for row in inspected]
     shown += ["", f"LIMITS: {limits}", "", "NOTES (written by other agents):" if notes else "NOTES: none"]
     shown += [as_data("note", note.text, **{"from": note.agent}) for note in notes]
-    shown += ["", f"STEPS YOU CAN QUEUE: {', '.join(steps)}",
+    if research_over is not None:
+        shown += ["", f"Research is over: attempt {research_over} may be returned and the check found nothing "
+                  f"to fix in it. Return it with FINAL: {research_over} if it answers the question, or "
+                  "ABSTAIN: with the reason if it does not.",
+                  "Start your reply with one decision line: FINAL: or ABSTAIN:."]
+        return "\n".join(shown)
+    shown += ["", f"STEPS YOU CAN QUEUE: {', '.join(steps)}"
+              + (f"; {' and '.join(later)} after the first attempt" if later else ""),
               "Return an attempt with FINAL once one may be returned, the check found nothing to fix "
               "in it, and it answers the question.",
               *(["THIS IS THE RUN'S LAST MODEL CALL: no step can run after it. Return an attempt with "
                  "FINAL, or ABSTAIN."] if last_call else []),
               "Start your reply with one decision line: NEXT:, INSPECT:, FINAL: or ABSTAIN:. Below a NEXT "
-              "line, on lines of their own: BRIEF: for a researcher, CLAIM: for a skeptic, and PASSAGES: "
-              "only to give the writer other passages than its default."]
+              "line, on lines of their own: a BRIEF: for each researcher and a CLAIM: for each skeptic, in "
+              "the order they are queued, and PASSAGES: only to give the writer other passages than its "
+              "default."]
     return "\n".join(shown)
 
 

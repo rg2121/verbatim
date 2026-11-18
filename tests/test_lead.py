@@ -136,8 +136,8 @@ def test_the_closing_line_asks_for_passages_only_to_change_the_writers() -> None
     # then named PASSAGES on 6 of 14 plain writer steps, mostly fewer than the default.
     assert view().splitlines()[-1] == (
         "Start your reply with one decision line: NEXT:, INSPECT:, FINAL: or ABSTAIN:. Below a NEXT "
-        "line, on lines of their own: BRIEF: for a researcher, CLAIM: for a skeptic, and PASSAGES: only "
-        "to give the writer other passages than its default.")
+        "line, on lines of their own: a BRIEF: for each researcher and a CLAIM: for each skeptic, in the "
+        "order they are queued, and PASSAGES: only to give the writer other passages than its default.")
 
 
 def test_the_lead_reads_what_the_asker_asked_of_it() -> None:
@@ -158,3 +158,39 @@ def test_the_lead_reads_the_questions_shape_by_v1s_rule_as_a_hint(shape: str, sa
 
 def test_one_passage_not_shown_is_one() -> None:
     assert "1 more passage, found lower in the searches that found these, is not shown." in view(hidden=1)
+
+
+def test_steps_kept_for_after_the_first_attempt_are_named_as_such() -> None:
+    shown = view(steps=("writer", "verifier"), later=("researcher", "skeptic"))
+    assert "STEPS YOU CAN QUEUE: writer, verifier; researcher and skeptic after the first attempt\n" in shown
+    assert "STEPS YOU CAN QUEUE: writer, researcher\n" in view()
+
+
+def test_once_research_is_over_the_lead_is_told_why_and_that_it_may_only_return_or_abstain() -> None:
+    shown = view(steps=(), research_over=2, last_call=True)
+    assert shown.endswith(
+        "\n\nResearch is over: attempt 2 may be returned and the check found nothing to fix in it. Return it "
+        "with FINAL: 2 if it answers the question, or ABSTAIN: with the reason if it does not.\n"
+        "Start your reply with one decision line: FINAL: or ABSTAIN:.")
+    assert "STEPS YOU CAN QUEUE" not in shown and "LAST MODEL CALL" not in shown
+    assert "NOTES (written by other agents):" in shown and "LIMITS: 9 model calls" in shown  # the facts stay
+
+
+def test_the_lead_is_told_the_most_a_research_step_costs() -> None:
+    from verbatim.agents.contract import RESEARCH_CALLS
+    from verbatim.agents.roster import LEAD_SYSTEM
+
+    # The M3b review: one took six calls where the Lead is told up to five.
+    assert RESEARCH_CALLS == 5 and "a researcher or skeptic up to five." in " ".join(LEAD_SYSTEM.split())
+
+
+def test_the_lead_reads_what_each_research_step_found() -> None:
+    # M4: a team wants --needs passages a part, as v1's board did; only researchers are held to it.
+    research = [("researcher", "the BLEU score", 1), ("researcher", "the dropout rate", 3),
+                ("skeptic", "it translates well", 0)]
+    assert ("\n\nRESEARCH (each step's brief, and the passages on the board it found):\n"
+            '- researcher, "the BLEU score": 1 passage; fewer than the 2 a part wants\n'
+            '- researcher, "the dropout rate": 3 passages\n'
+            '- skeptic, "it translates well": 0 passages\n\nATTEMPTS') in view(research=research, needs=2)
+    assert "fewer than" not in view(research=research)  # with no --needs, nothing is wanted
+    assert "RESEARCH (" not in view()

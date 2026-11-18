@@ -201,6 +201,19 @@ def _reasons(attempts: Sequence[Attempt]) -> dict[int, str | None]:
     return reasons
 
 
+def nothing_to_fix(tally: Tally) -> bool:
+    """The check found nothing to fix in an attempt: a verified citation, and no
+    failed check, unbacked sentence or uncited claim."""
+    return bool(tally.verified) and not (tally.failed or tally.unbacked or tally.uncited)
+
+
+def clean_attempts(attempts: Sequence[Attempt]) -> tuple[int, ...]:
+    """The attempts that may be returned and in which the check found nothing to fix."""
+    legal = set(legal_returns(attempts))
+    return tuple(attempt.number for attempt in attempts
+                 if attempt.number in legal and nothing_to_fix(attempt.tally))
+
+
 def first_by_rank(attempts: Sequence[Attempt]) -> int | None:
     """What code returns when a run ends incomplete: of the legal attempts, the one
     with the most verified citations, then the fewest failed checks, then the
@@ -247,6 +260,7 @@ def legal_verdicts(*, refutation_verified: bool, queries: int, papers: int) -> t
 
 RESEARCH_STEPS = ("researcher", "skeptic")
 RESEARCH_MIN = 2  # model calls a research step needs: a search, and its report
+RESEARCH_CALLS = 5  # the most model calls one research step makes: what the Lead is told it costs
 LEAD_STEPS = (*RESEARCH_STEPS, "writer", "verifier")
 MAX_QUEUE = 4
 MAX_INSPECT = 4
@@ -254,12 +268,23 @@ MAX_INSPECT = 4
 
 def lead_action_refused(action: Next | Inspect | Final | Abstain, *, board: Collection[str],
                         attempts: Sequence[Attempt], steps: Sequence[str] = LEAD_STEPS,
-                        attempts_left: int | None = None, research_calls: int | None = None) -> str | None:
+                        attempts_left: int | None = None, research_calls: int | None = None,
+                        plain: bool = False) -> str | None:
     """Why the Lead may not take `action` now, or None if it may. `board` holds the
     ids of the passages found so far, `attempts` what has been written, `steps`
     the agents this run's Lead can send work to, `attempts_left` the writer
     attempts the budget still allows, and `research_calls` the model calls
-    research could spend (None: no limit). Abstaining is always legal."""
+    research could spend (None: no limit). Abstaining is always legal.
+
+    `plain` is a plain ask (not --plan, --tools or --deep), which writes from the
+    opening search before it researches, and stops once an attempt is clean. Its
+    research is legal only once an attempt is written, or when the board holds
+    nothing to write from. Once an attempt may be returned with nothing to fix
+    (clean_attempts), the Lead may only return an attempt or abstain."""
+    if plain and isinstance(action, (Next, Inspect)) and (done := clean_attempts(attempts)):
+        return (f"research is over: attempt {done[0]} may be returned and the check found nothing to fix "
+                f"in it. Return it with FINAL: {done[0]} if it answers the question, or ABSTAIN: with the "
+                "reason if it does not")
     if isinstance(action, Next):
         writers = action.steps.count("writer")
         if attempts_left is not None and writers > attempts_left:
@@ -267,6 +292,9 @@ def lead_action_refused(action: Next | Inspect | Final | Abstain, *, board: Coll
                     if attempts_left == 0 else
                     f"only {attempts_left} writer attempt{'s' * (attempts_left != 1)} left")
         research = sum(step in RESEARCH_STEPS for step in action.steps)
+        if research and plain and not attempts and board:
+            return ("the writer goes first in this run, from the passages the opening search found: "
+                    "queue the writer, and research after its attempt if the attempt falls short")
         if research and research_calls is not None and research_calls < RESEARCH_MIN:
             return ("no model calls are left for research: the rest are kept for a writer step and "
                     "your last decision. Write, or return an attempt with FINAL, or ABSTAIN")
@@ -296,12 +324,20 @@ def _queue_refused(action: Next, board: Collection[str], attempts: Sequence[Atte
         return "a queue needs at least one step"
     if len(action.steps) > MAX_QUEUE:
         return f"a queue holds at most {MAX_QUEUE} steps"
-    if "researcher" in action.steps and not action.brief:
+    researchers, skeptics = action.steps.count("researcher"), action.steps.count("skeptic")
+    if researchers and not action.briefs:
         return ("a researcher step needs a BRIEF: line, below the NEXT line, saying what to find, "
                 "e.g. BRIEF: the training time of the big model")
-    if "skeptic" in action.steps and not (action.claim or action.brief):
+    if researchers and len(action.briefs) != researchers:
+        return (f"{_lines(researchers, 'researcher step')} and {_lines(len(action.briefs), 'BRIEF line')}: "
+                "give each researcher a BRIEF line of its own, in the order they are queued")
+    claims = skeptic_claims(action)
+    if skeptics and not claims:
         return ("a skeptic step needs a CLAIM: line, below the NEXT line, with the claim to test, "
                 "e.g. CLAIM: the model is faster than recurrent models")
+    if skeptics and len(claims) != skeptics:
+        return (f"{_lines(skeptics, 'skeptic step')} and {_lines(len(claims), 'CLAIM line')}: "
+                "give each skeptic a CLAIM line of its own, in the order they are queued")
     if action.passages and "writer" not in action.steps:
         return ("passage ids go with a writer step, as its PASSAGES; a researcher works from its "
                 "BRIEF, and INSPECT shows you passages in full")
@@ -315,6 +351,19 @@ def _queue_refused(action: Next, board: Collection[str], attempts: Sequence[Atte
         found = found or step in RESEARCH_STEPS
         drafted = drafted or step == "writer"
     return _off_board(action.passages, board)
+
+
+def skeptic_claims(action: Next) -> tuple[str, ...]:
+    """What each queued skeptic tests, in order: the CLAIM lines; with none, and
+    no researcher queued to take them, the BRIEF lines (as one BRIEF served a
+    lone skeptic before skeptics had CLAIMs)."""
+    if action.claims or "researcher" in action.steps:
+        return action.claims
+    return action.briefs
+
+
+def _lines(number: int, noun: str) -> str:
+    return f"{number} {noun}{'s' * (number != 1)}"
 
 
 def _off_board(ids: Iterable[str], board: Collection[str]) -> str | None:

@@ -26,9 +26,10 @@ The team:
   only to have another draft reviewed.
 
 Start your reply with one decision line:
-NEXT: <steps, in order>   steps from the team. Below it, each on a line of its own: BRIEF: for
-                          a researcher, CLAIM: for a skeptic, and PASSAGES: <ids> for a writer
-                          that should use other passages than its default.
+NEXT: <steps, in order>   steps from the team. Below it, each on a line of its own: a BRIEF:
+                          for each researcher and a CLAIM: for each skeptic, in the order they
+                          are queued, and PASSAGES: <ids> for a writer that should use other
+                          passages than its default.
 INSPECT: <passage ids>    to read up to 4 passages from the board in full
 FINAL: <attempt number>   to return an attempt the facts say may be returned
 ABSTAIN: <reason>         when the corpus does not answer the question
@@ -38,6 +39,10 @@ NEXT: writer
 
 NEXT: researcher, writer
 BRIEF: the dataset the method was evaluated on
+
+NEXT: researcher, researcher
+BRIEF: the dataset the method was evaluated on
+BRIEF: the baselines it was compared with
 
 NEXT: skeptic
 CLAIM: the method outperforms its baselines on every benchmark
@@ -111,5 +116,5 @@ RESEARCHER = AgentSpec(name="researcher", role="researcher", system=RESEARCHER_S
                        tools=tuple(schema["name"] for schema in TOOL_SCHEMAS), max_steps=4,
                        last_turn=LAST_TURN_SYSTEM)
 SKEPTIC = AgentSpec(name="skeptic", role="skeptic", system=SKEPTIC_SYSTEM,
-                    tools=("search_chunks",), max_steps=3, stance="adversarial", brief_from="claim",
+                    tools=("search_chunks",), max_steps=3, stance="adversarial", brief_from="claims",
                     last_turn=LAST_TURN_SYSTEM)

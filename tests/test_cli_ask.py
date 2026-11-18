@@ -157,13 +157,14 @@ def test_by_default_the_team_answers_on_a_small_budget_searching_as_v1(corpus: P
                            "max_per_paper": config.ASK_MAX_PER_PAPER, "include_references": False, **ranking}
     assert deps.retrieval == {**ranking, "include_references": False}
     assert deps.subject_check and seen["llm"] is None and seen["resume"] is False
+    assert deps.plain  # the M3b trial: a plain ask writes before it researches
     assert seen["settings"]["passages"] == config.ASK_PASSAGES and seen["settings"]["deep"] is False
 
 
 @pytest.mark.parametrize(("flags", "check"), [
-    (["--deep"], lambda deps: deps.budget == graphs.DEEP_BUDGET),
-    (["--plan"], lambda deps: deps.instructions == (graphs.PLAN_INSTRUCTION,)),
-    (["--tools"], lambda deps: deps.instructions == (graphs.TOOLS_INSTRUCTION,)),
+    (["--deep"], lambda deps: deps.budget == graphs.DEEP_BUDGET and not deps.plain),
+    (["--plan"], lambda deps: deps.instructions == (graphs.PLAN_INSTRUCTION,) and not deps.plain),
+    (["--tools"], lambda deps: deps.instructions == (graphs.TOOLS_INSTRUCTION,) and not deps.plain),
     (["--no-rerank"], lambda deps: deps.search["reranker"] is None and deps.retrieval["reranker"] is None),
     (["--no-graph"], lambda deps: not deps.search["use_graph"] and not deps.retrieval["use_graph"]),
     (["--use-compare"], lambda deps: deps.search["use_compare"] and deps.retrieval["use_compare"]),

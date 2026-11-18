@@ -290,19 +290,19 @@ def test_the_lead_queues_steps_from_the_roster_with_what_each_needs() -> None:
         return lead_action_refused(action, board=board, attempts=list(attempts))
 
     assert refused(Next(("writer",))) is None
-    assert refused(Next(("researcher", "writer"), brief="find the training time")) is None
+    assert refused(Next(("researcher", "writer"), briefs=("find the training time",))) is None
     assert "'librarian' is not a step" in refused(Next(("librarian",)))
-    assert "at most 4 steps" in refused(Next(("researcher",) * 5, brief="x"))
+    assert "at most 4 steps" in refused(Next(("researcher",) * 5, briefs=("x",)))
     assert "BRIEF" in refused(Next(("researcher", "writer")))
-    assert "PASSAGES" in refused(Next(("researcher",), brief="x", passages=(ID1,)))
+    assert "PASSAGES" in refused(Next(("researcher",), briefs=("x",), passages=(ID1,)))
     assert f"passage {'d' * 16} is not on the board" in refused(Next(("writer",), passages=("d" * 16,)))
     assert "no draft" in refused(Next(("verifier", "writer")))
     assert refused(Next(("writer", "verifier"))) is None
     assert "at least one step" in refused(Next(()))
     # A writer step needs passages: on the board, or from research queued before it.
     assert "no passages" in refused(Next(("writer",)), board=set())
-    assert refused(Next(("researcher", "writer"), brief="x"), board=set()) is None
-    assert "no passages" in refused(Next(("writer", "researcher"), brief="x"), board=set())
+    assert refused(Next(("researcher", "writer"), briefs=("x",)), board=set()) is None
+    assert "no passages" in refused(Next(("writer", "researcher"), briefs=("x",)), board=set())
 
 
 def test_the_lead_inspects_at_most_four_passages_from_the_board() -> None:
@@ -329,9 +329,9 @@ def test_a_writer_step_needs_an_attempt_left_and_a_skeptic_its_claim() -> None:
     assert "only 1 writer attempt left" in refused(Next(("writer", "writer")), left=1)
     assert refused(Next(("writer",)), left=1) is None and refused(Next(("writer",))) is None
     assert "CLAIM" in refused(Next(("skeptic",)))
-    assert refused(Next(("skeptic",), claim="it is fast")) is None
-    assert refused(Next(("skeptic",), brief="it is fast")) is None  # a brief serves as its claim
-    assert "BRIEF" in refused(Next(("researcher",), claim="it is fast"))
+    assert refused(Next(("skeptic",), claims=("it is fast",))) is None
+    assert refused(Next(("skeptic",), briefs=("it is fast",))) is None  # a brief serves as its claim
+    assert "BRIEF" in refused(Next(("researcher",), claims=("it is fast",)))
 
 
 def test_research_needs_calls_of_its_own_to_be_queued() -> None:
@@ -339,12 +339,87 @@ def test_research_needs_calls_of_its_own_to_be_queued() -> None:
     def refused(action: Next, research_calls=None) -> str | None:
         return lead_action_refused(action, board=BOARD, attempts=[], research_calls=research_calls)
 
-    assert "no model calls are left for research" in refused(Next(("researcher",), brief="x"), 0)
-    assert "no model calls are left for research" in refused(Next(("writer", "skeptic"), claim="x"), 0)
+    assert "no model calls are left for research" in refused(Next(("researcher",), briefs=("x",)), 0)
+    assert "no model calls are left for research" in refused(Next(("writer", "skeptic"), claims=("x",)), 0)
     # One call is a search with no report (review of M3a): a research step needs two.
-    assert "no model calls are left for research" in refused(Next(("researcher",), brief="x"), 1)
-    assert refused(Next(("researcher",), brief="x"), 2) is None
-    two = Next(("researcher", "skeptic"), brief="x", claim="y")
+    assert "no model calls are left for research" in refused(Next(("researcher",), briefs=("x",)), 1)
+    assert refused(Next(("researcher",), briefs=("x",)), 2) is None
+    two = Next(("researcher", "skeptic"), briefs=("x",), claims=("y",))
     assert "each research step needs 2" in refused(two, 3) and refused(two, 4) is None
-    assert refused(Next(("researcher",), brief="x")) is None
+    assert refused(Next(("researcher",), briefs=("x",))) is None
     assert refused(Next(("writer",)), 0) is None
+
+
+def test_a_run_that_writes_first_researches_only_after_its_first_attempt() -> None:
+    # The M3b trial: research queued before the first draft spent all 12 calls in 4 of 7 runs.
+    attempts = [Attempt(1, Tally(verified=1, failed=1, passages=(ID1,)))]  # with something to fix
+
+    def refused(action: Next, attempts=(), board=BOARD) -> str | None:
+        return lead_action_refused(action, board=board, attempts=list(attempts), plain=True)
+
+    for research in (Next(("researcher",), briefs=("x",)), Next(("writer", "researcher"), briefs=("x",)),
+                     Next(("skeptic",), claims=("y",))):
+        assert "the writer goes first" in refused(research)
+        assert refused(research, attempts) is None
+    assert refused(Next(("writer",))) is None
+    # With nothing on the board to write from, research is the only way to begin.
+    assert refused(Next(("researcher", "writer"), briefs=("x",)), board=set()) is None
+    # A run that does not write first (ask --plan, --tools, --deep) may research at once.
+    assert lead_action_refused(Next(("researcher",), briefs=("x",)), board=BOARD, attempts=[]) is None
+
+
+def test_once_an_attempt_is_clean_a_plain_ask_may_only_return_an_attempt_or_abstain() -> None:
+    # The second trial: after a clean first attempt the Lead did more in 4 of 4 runs, and
+    # returned that same attempt in two of them. The third: still offered other passages
+    # and INSPECT, it asked for the writer with none, then for 8 passages, and failed.
+    clean = [Attempt(1, Tally(verified=1, passages=(ID1,)))]
+    flagged = [Attempt(1, Tally(verified=1, failed=1, passages=(ID1,)))]
+
+    def refused(action, attempts, plain=True, left=None) -> str | None:
+        return lead_action_refused(action, board=BOARD, attempts=list(attempts), plain=plain, attempts_left=left)
+
+    for more in (Next(("researcher",), briefs=("x",)), Next(("skeptic",), claims=("y",)), Next(("verifier",)),
+                 Next(("writer",)), Next(("writer",), passages=(ID2, ID3)), Inspect((ID1,))):
+        assert refused(more, clean) == (
+            "research is over: attempt 1 may be returned and the check found nothing to fix in it. "
+            "Return it with FINAL: 1 if it answers the question, or ABSTAIN: with the reason if it does not")
+        assert refused(more, flagged) is None  # an attempt with something to fix
+        assert refused(more, clean, plain=False) is None  # ask --plan, --tools, --deep
+    assert "research is over" in refused(Next(("writer",)), clean, left=0)  # the reason that tells it what to do
+    for still in (Final(1), Abstain("off topic")):
+        assert refused(still, clean) is None
+    # It chooses among the legal attempts (I10): another one neither dominates may be returned too.
+    both = [Attempt(1, Tally(verified=2, failed=1, passages=(ID1, ID2))), Attempt(2, Tally(verified=1, passages=(ID3,)))]
+    assert refused(Final(1), both) is None and "research is over: attempt 2" in refused(Inspect((ID1,)), both)
+
+
+def test_an_attempt_is_clean_when_it_may_be_returned_and_the_check_found_nothing_to_fix() -> None:
+    from verbatim.agents.contract import clean_attempts
+
+    assert clean_attempts([Attempt(1, Tally(verified=1, passages=(ID1,)))]) == (1,)
+    assert clean_attempts([Attempt(1, Tally())]) == ()  # cites nothing: a decline, not an answer
+    for problem in ({"failed": 1}, {"unbacked": 1}, {"uncited": 1}):
+        assert clean_attempts([Attempt(1, Tally(verified=1, passages=(ID1,), **problem))]) == ()
+    # One another dominates may not be returned, so it is not clean either.
+    assert clean_attempts([Attempt(1, Tally(verified=1, passages=(ID1,))),
+                           Attempt(2, Tally(verified=2, passages=(ID1, ID2)))]) == (2,)
+
+
+def test_each_researcher_and_skeptic_in_a_queue_needs_a_line_of_its_own() -> None:
+    # A team (M4) researches several parts at once; one BRIEF for two researchers would research one twice.
+    def refused(action: Next) -> str | None:
+        return lead_action_refused(action, board=BOARD, attempts=[])
+
+    two = ("researcher", "researcher", "writer")
+    assert refused(Next(two, briefs=("x", "y"))) is None
+    assert refused(Next(two, briefs=("x",))) == (
+        "2 researcher steps and 1 BRIEF line: give each researcher a BRIEF line of its own, in the order "
+        "they are queued")
+    assert "1 researcher step and 2 BRIEF lines" in refused(Next(("researcher",), briefs=("x", "y")))
+    assert refused(Next(("skeptic", "skeptic"), claims=("x", "y"))) is None
+    assert "2 skeptic steps and 1 CLAIM line" in refused(Next(("skeptic", "skeptic"), claims=("x",)))
+    assert "1 skeptic step and 2 CLAIM lines" in refused(Next(("skeptic",), claims=("x", "y")))
+    # A lone skeptic's BRIEF serves as its CLAIM, but not beside a researcher, whose BRIEF it is.
+    assert refused(Next(("skeptic",), briefs=("x",))) is None
+    assert "needs a CLAIM" in refused(Next(("researcher", "skeptic"), briefs=("x",)))
+    assert refused(Next(("researcher", "skeptic"), briefs=("x",), claims=("y",))) is None

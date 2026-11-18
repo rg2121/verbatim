@@ -166,7 +166,7 @@ from verbatim.agents.runtime import checkpoints
 from verbatim.agents.scoped import ScopedCorpus
 from verbatim.agents.state import CitationRecord, Draft, Final, Inspect, Next, spent
 from verbatim.answers import RoleCompletion
-from verbatim.cli import ask_settings, build_parser
+from verbatim.cli import ask_settings, build_parser, from_skeptic, team_settings
 from verbatim.contracts import Cost
 from verbatim.corpus import CorpusStore
 from verbatim.embedding import FastEmbedEmbedder
@@ -212,7 +212,7 @@ RESULTS = ROOT / "evals" / "results" / "v2-arms"
 # what they run on.
 CODE = ("src/verbatim", "evals/v2_arms.py", "evals/arm_records.py", "pyproject.toml", "uv.lock")
 SHARED = "evals/arm_records.py"  # the record format both workers write, pinned with v1
-COMING = {"team": "M4", "report": "M5", "gaps": "M6"}  # the arms v2 has yet to build, and when
+COMING = {"report": "M5", "gaps": "M6"}  # the arms v2 has yet to build, and when
 DIGEST_RERUNS = 1  # a case whose two runs differ in digest is rerun for both, this many times
 STOPPED, DIGEST_CHANGED, INTERRUPTED = 3, 4, 130  # how the driver ends when it ends early
 # Variables that could make a worker run another checkout's code; neither gets them.
@@ -321,8 +321,9 @@ def attempts(drafts: Iterable[Draft]) -> list[dict[str, Any]]:
 
 
 class Worker:
-    """One v2 process: `verbatim ask` on each case, with the clients the CLI
-    builds kept across requests and its runs saved as the CLI saves them, in a
+    """One v2 process: `verbatim ask` or `verbatim team` on each case, as its
+    set's arm says, with the clients the CLI builds kept across requests and its
+    runs saved as the CLI saves them, in a
     checkpoint file of the evaluation's own. Each attempt at a case is a thread of
     its own, deleted once recorded, since an evaluated run is never resumed. Every
     record says which v2 code wrote it, and the model's digest as it was then."""
@@ -333,6 +334,9 @@ class Worker:
         # `verbatim ask --state STATE [--llm LLM]`'s settings, read from the CLI's own parser.
         self.settings = ask_settings(build_parser().parse_args(
             ["ask", "--state", str(state), *(["--llm", llm] if llm else [])]))
+        # `verbatim team QUESTION --state STATE [--llm LLM]`'s: its defaults for --tasks, --needs, --max-steps.
+        self.team_settings = team_settings(build_parser().parse_args(
+            ["team", "-", "--state", str(state), *(["--llm", llm] if llm else [])]))
         self.code = code_identity()
         self._sets: dict[str, dict[str, dict[str, Any]]] = {}
         self._clients: dict[str, Any] = {}
@@ -355,14 +359,16 @@ class Worker:
             self._sets[set_name] = {case_id(row): row for row in read_set(self.manifest[set_name])}
         return self._sets[set_name]
 
-    def ask(self, case: dict[str, Any], thread: str,
-            decisions: list[Decided]) -> tuple[graphs.Outcome, ScopedCorpus]:
-        """`verbatim ask QUESTION` on one case, the papers it names hidden from the run."""
+    def ask(self, case: dict[str, Any], thread: str, decisions: list[Decided],
+            arm: str = "ask") -> tuple[graphs.Outcome, ScopedCorpus]:
+        """`verbatim ask QUESTION`, or for the team arm `verbatim team QUESTION`,
+        on one case, the papers it names hidden from the run."""
+        settings = self.team_settings if arm == "team" else self.settings
         scope = ScopedCorpus(self.corpus, case.get("hide", ()))
-        deps = graphs.ask_deps(self.settings, scope, self.embedder, self.completion)
+        deps = graphs.ask_deps(settings, scope, self.embedder, self.completion)
         deps = replace(deps, policy=Recorded(deps.policy, decisions))
         return graphs.run(case["question"], deps, saver=self.saver, thread_id=thread,
-                          settings=self.settings), scope
+                          settings=settings), scope
 
     def fields(self, case: dict[str, Any], outcome: graphs.Outcome, scope: ScopedCorpus,
                decisions: Sequence[Decided], thread: str) -> dict[str, Any]:
@@ -388,6 +394,9 @@ class Worker:
             "attempts": attempts(state.get("drafts", [])),
             "inspect": inspect_use(decisions),
             "verifier_decisions": verifier_decisions(state.get("citations", [])),
+            "research": [list(step) for step in graphs.research_found(state.get("notes", []),
+                                                                         state.get("board", []))],
+            "from_skeptic": None if answer is None else list(from_skeptic(state.get("board", []), answer)),
         }
 
     def answer(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -405,7 +414,7 @@ class Worker:
         payload: dict[str, Any] = {}
         decisions: list[Decided] = []
         try:
-            outcome, scope = self.ask(row, thread, decisions)
+            outcome, scope = self.ask(row, thread, decisions, entry.arm)
             payload = self.fields(row, outcome, scope, decisions, thread)
             status, error = outcome.status, outcome.error
         except Exception as raised:  # noqa: BLE001 - every failure is recorded and classified

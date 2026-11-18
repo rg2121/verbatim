@@ -10,9 +10,9 @@ ends that step as a protocol failure. Whether a readable decision is legal is
 the contract's to say, not the parser's.
 
 The parser reads what the local model was seen to write: a NEXT line that names
-another decision (NEXT: INSPECT: <ids>), ids or a BRIEF on the NEXT line, an
-optional argument given as None, arguments on the CALL line, a DONE followed by
-a list, an ACTIONS: header over its decisions.
+another decision (NEXT: INSPECT: <ids>), ids or a BRIEF on the NEXT line, a
+CLAIM line written as SKEPTIC:, an optional argument given as None, arguments on
+the CALL line, a DONE followed by a list, an ACTIONS: header over its decisions.
 """
 
 from __future__ import annotations
@@ -57,6 +57,8 @@ OTHER_DECISION = re.compile(r"(?P<word>inspect(?:or|ion)?|final|abstain)\b[\s:*`
 NAMED_KEYS = {"i": "INSPECT", "f": "FINAL", "a": "ABSTAIN"}
 # What a NEXT line may carry on the line itself, as the model writes it: NEXT: researcher BRIEF: ...
 INLINE_KEY = re.compile(r"\b(BRIEF|CLAIM|PASSAGES)[ \t]*:", re.IGNORECASE)
+# A line named after a research step is that step's line: SKEPTIC: <claim> is CLAIM: <claim>.
+STEP_LINES = {"RESEARCHER": "BRIEF", "SKEPTIC": "CLAIM"}
 # Steps written after such a value, set off from it: "BRIEF: find X, then writer".
 _STEP = "(?:" + "|".join(LEAD_STEPS) + r")\b"
 _JOIN = r"(?:(?:then|and|the)\s+)*"
@@ -162,9 +164,9 @@ def ask_twice(ask: Callable[[str, str], str], system: str, user: str,
 
 
 def parse_lead(reply: str) -> Next | Inspect | Final | Abstain:
-    """The Lead's one decision: NEXT (with BRIEF, CLAIM and PASSAGES), INSPECT,
-    FINAL or ABSTAIN."""
-    found = _named(lines(reply))
+    """The Lead's one decision: NEXT (with a BRIEF per researcher, a CLAIM per
+    skeptic, and PASSAGES), INSPECT, FINAL or ABSTAIN."""
+    found = [replace(line, key=STEP_LINES.get(line.key, line.key)) for line in _named(lines(reply))]
     chosen = _decision(found, LEAD_DECISIONS, "reply with exactly one decision line: NEXT:, "
                                               "INSPECT:, FINAL: or ABSTAIN:")
     key, value = chosen.key, chosen.value
@@ -208,7 +210,7 @@ def _queue(found: list[Line], value: str) -> Next:
     if not steps:
         raise ProtocolError("NEXT: names the steps to take, in order, e.g. NEXT: researcher, writer")
     listed = _writer_passages([*_values(found, "PASSAGES"), *inline.get("PASSAGES", [])])
-    return Next(steps=steps, brief=_first(found, "BRIEF", inline), claim=_first(found, "CLAIM", inline),
+    return Next(steps=steps, briefs=_given(found, "BRIEF", inline), claims=_given(found, "CLAIM", inline),
                 passages=tuple(dict.fromkeys((*passage_ids(head), *listed))))
 
 
@@ -225,8 +227,11 @@ def _split_inline(value: str) -> tuple[str, dict[str, list[str]]]:
     return head, inline
 
 
-def _first(found: list[Line], key: str, inline: Mapping[str, list[str]]) -> str:
-    return next(iter([*_values(found, key), *inline.get(key, [])]), "")
+def _given(found: list[Line], key: str, inline: Mapping[str, list[str]]) -> tuple[str, ...]:
+    """A key's values in the order written, those on the NEXT line first: one
+    per researcher (BRIEF) or skeptic (CLAIM) queued. An empty one is a heading,
+    and one written twice is read once."""
+    return tuple(dict.fromkeys(value for value in (*inline.get(key, []), *_values(found, key)) if value))
 
 
 def parse_verification(reply: str) -> Verification:

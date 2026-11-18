@@ -131,7 +131,7 @@ Every command takes `--help`: `uv run verbatim <command> --help`.
 | **Answer** | `search` | hybrid by default; `--mode keyword` or `vector` |
 | | `ask` | an answer with verified citations |
 | | `report` | a sectioned literature review with one bibliography |
-| | `team` | workers around a shared evidence board |
+| | `team` | the lead splits a question into parts, researches each and tests one |
 | | `gaps` | claims of what the literature lacks, which another agent tries to refute |
 | **Evaluate** | `eval`, `eval-answers`, `author-cases` | score retrieval, score answers, write held-out questions |
 | **Share** | `serve` | the web page and JSON API on `127.0.0.1:8000` |
@@ -140,8 +140,10 @@ Every command takes `--help`: `uv run verbatim <command> --help`.
 | | `distill` | training examples from openly licensed papers only |
 
 **Options for `ask`:** a lead agent answers through a small team (a researcher, a
-skeptic, the writer and a verifier) on a budget of 12 model calls; `--deep` gives
-it 30. `--plan` asks it to split the question and research each part; `--tools`
+skeptic, the writer and a verifier) on a budget of 12 model calls. The writer
+answers first, from the opening search, and the team researches only after that
+answer, if it falls short; `--deep` gives it 30 calls and lets it research first.
+`--plan` asks it to split the question and research each part; `--tools`
 tells it the catalogue may answer better than passages (what is recent, a named
 paper); `--arxiv-id` answers from one paper, with no research. `--max-per-paper`
 caps passages per paper (default 3), `--no-rerank` skips the reranker, and these
@@ -150,6 +152,11 @@ is not complete says so on its first line. A run stopped with Ctrl-C or a failur
 goes on with `ask --resume`, on the corpus it read; `ask --stopped` lists the
 stopped runs, and `ask --discard RUN` deletes one. A run another process is
 running is neither resumed nor deleted.
+
+**`team`** asks the same lead to split the question into at most `--tasks` parts
+(default 3), give each a researcher and have the skeptic test one, wanting
+`--needs` passages a part (default 2), on 30 calls; `--max-steps` caps its turns
+(default 12). A team run is resumed, listed and deleted with `ask`'s flags.
 
 **`report`** plans three to five section questions and answers each through the
 same verified path. `--agents` retries a section that fails verification with a

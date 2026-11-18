@@ -61,14 +61,15 @@ class Named(Model):
 @pytest.fixture
 def manifest(tmp_path: Path) -> Path:
     """Frozen sets of each kind: two questions, the first with its answering paper
-    hidden, a pair of the kind the team arm reads, and a case hiding a paper the
-    corpus does not hold."""
+    hidden, a pair of the kind the team arm reads, a case hiding a paper the
+    corpus does not hold, and a topic of the kind the report arm (M5) reads."""
     sets = {
         "dev": ("questions", [{"question": QUESTION, "expect_papers": [FIRST]},
                               {"question": OTHER_QUESTION, "expect_papers": [SECOND]}]),
         "abst": ("abstention", [{"question": QUESTION, "expect_papers": [FIRST], "hide": [FIRST]}]),
         "pairs": ("breadth", [{"question": "how do the two compare?"}]),
         "unheld": ("abstention", [{"question": QUESTION, "hide": ["2699.99999v1"]}]),
+        "talks": ("topics", [{"topic": "machine translation"}]),
     }
     entries = {}
     for name, (kind, rows) in sets.items():
@@ -160,17 +161,18 @@ def test_each_attempt_at_a_case_is_a_run_of_its_own(corpus: Path, worker) -> Non
 
 
 @pytest.mark.parametrize(("replies", "budget", "decisions", "inspect"), [
-    # An INSPECT with an attempt on the board, followed by returning it.
-    (("NEXT: writer", "DRAFT", "INSPECT: {first}", "FINAL: 1"), None,
+    # An INSPECT with an attempt on the board, followed by returning it. (After a clean
+    # attempt a plain ask may only return or abstain, so the attempt here declines.)
+    (("NEXT: writer", "DECLINE", "INSPECT: {first}", "FINAL: 1"), None,
      ["NEXT: writer", "INSPECT: 1", "FINAL: 1"], {"all": 1, "used": 1, "not_accept_after": 0}),
     # Followed by another attempt: looking changed course.
-    (("NEXT: writer", "DRAFT", "INSPECT: {first}", "NEXT: writer", "DRAFT", "FINAL: 2"), None,
+    (("NEXT: writer", "DECLINE", "INSPECT: {first}", "NEXT: writer", "DRAFT", "FINAL: 2"), None,
      ["NEXT: writer", "INSPECT: 1", "NEXT: writer", "FINAL: 2"], {"all": 1, "used": 1, "not_accept_after": 1}),
     # Before the first attempt nothing can be returned, so it cannot show either way.
     (("INSPECT: {first}", "NEXT: writer\nPASSAGES: {first}", "DRAFT", "FINAL: 1"), None,
      ["INSPECT: 1", "NEXT: writer (PASSAGES: 1)", "FINAL: 1"], {"all": 1, "used": 0, "not_accept_after": 0}),
     # The run's last decision: nothing follows it.
-    (("NEXT: writer", "DRAFT", "INSPECT: {first}"), Budget(max_calls=4, max_attempts=3),
+    (("NEXT: writer", "DECLINE", "INSPECT: {first}"), Budget(max_calls=4, max_attempts=3),
      ["NEXT: writer", "INSPECT: 1"], {"all": 1, "used": 0, "not_accept_after": 0}),
 ])
 def test_inspect_is_counted_with_whether_anything_but_accepting_followed(corpus: Path, worker, monkeypatch, replies,
@@ -178,8 +180,8 @@ def test_inspect_is_counted_with_whether_anything_but_accepting_followed(corpus:
     if budget is not None:
         monkeypatch.setattr(graphs, "ASK_BUDGET", budget)
     first = chunk_of(corpus, FIRST)
-    draft = cite(f"{GOOD} [1].", (1, first, GOOD))
-    script = [draft if reply == "DRAFT" else reply.format(first=first) for reply in replies]
+    drafts = {"DRAFT": cite(f"{GOOD} [1].", (1, first, GOOD)), "DECLINE": {"answer": "Not said.", "citations": []}}
+    script = [drafts.get(reply) or reply.format(first=first) for reply in replies]
     record = answer(worker, Named("Machine translation results", *script))
     assert record["status"] == ("complete" if budget is None else "budget_exhausted")
     assert record["decisions"] == decisions and record["inspect"] == inspect
@@ -271,9 +273,10 @@ def test_serving_stops_at_an_infrastructure_failure(worker) -> None:
 
 
 def test_the_worker_refuses_an_arm_v2_has_not_built_and_a_set_of_another_kind(worker) -> None:
+    topic = arm_records.case_id({"topic": "machine translation"})
+    with pytest.raises(ValueError, match="the v2 report arm is built at M5"):
+        worker.answer({"arm": "report", "set": "talks", "case": topic, "order": 0})
     case = arm_records.case_id({"question": "how do the two compare?"})
-    with pytest.raises(ValueError, match="the v2 team arm is built at M4"):
-        worker.answer({"arm": "team", "set": "pairs", "case": case, "order": 0})
     with pytest.raises(ValueError, match="set 'pairs' holds breadth, not ask cases"):
         worker.answer({"arm": "ask", "set": "pairs", "case": case, "order": 0})
 
@@ -629,8 +632,8 @@ def test_the_pins_are_the_headers(manifest: Path) -> None:
 
 
 def test_the_driver_refuses_a_set_whose_v2_arm_is_not_built(manifest: Path, tmp_path: Path) -> None:
-    with pytest.raises(SystemExit, match="the v2 team arm is built at M4"):
-        v2_arms.main(["drive", "--set", "pairs", "--manifest", str(manifest), "--out", str(tmp_path / "out")])
+    with pytest.raises(SystemExit, match="the v2 report arm is built at M5"):
+        v2_arms.main(["drive", "--set", "talks", "--manifest", str(manifest), "--out", str(tmp_path / "out")])
 
 
 def test_the_driver_refuses_a_case_hiding_a_paper_the_corpus_does_not_hold(corpus: Path, manifest: Path,
@@ -779,3 +782,37 @@ def test_a_worker_process_can_be_ended_at_once(tmp_path: Path) -> None:
     started = time.monotonic()
     busy.close(at_once=True)  # a worker in the middle of a case: that case is rerun anyway
     assert time.monotonic() - started < 10 and busy.process.returncode is not None
+
+
+# -- M4: the team arm -----------------------------------------------------------------------
+
+
+def test_the_worker_runs_a_teams_case_exactly_as_verbatim_team_does(corpus: Path, worker, monkeypatch,
+                                                                     capsys) -> None:
+    from test_cli_team import RESEARCH, team
+
+    first = chunk_of(corpus, FIRST)
+    replies = ("Machine translation results", *RESEARCH, "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)),
+               "FINAL: 1")
+    by_cli, by_worker = Model(*replies), Named(*replies)
+    asked: list = []
+    real = graphs.run
+
+    def recording(question, deps, **options):
+        asked.append((options["settings"], deps.budget, deps.instructions, deps.max_turns, deps.needs, deps.plain))
+        return real(question, deps, **options)
+
+    monkeypatch.setattr(graphs, "run", recording)
+    team(monkeypatch, corpus, by_cli, "how do the two compare?")
+    capsys.readouterr()
+    worker.script["model"] = by_worker
+    record = worker.answer({"arm": "team", "set": "pairs", "order": 0,
+                            "case": arm_records.case_id({"question": "how do the two compare?"})})
+    assert record["status"] == "complete" and record["arm"] == "v2"
+    assert by_worker.calls == by_cli.calls  # every model call, word for word
+    assert asked[0] == asked[1] and asked[0][0]["team"] == {"tasks": 3, "needs": 2, "max_steps": 12}
+    assert record["team"] == ["describer", "lead", "researcher", "researcher", "skeptic", "skeptic", "lead",
+                              "writer", "lead"]
+    assert record["research"] == [["researcher", "the BLEU score", 1], ["skeptic", "it translates well", 1]]
+    assert record["from_skeptic"] == [0, 1]
+    assert record["decisions"] == ["NEXT: researcher, skeptic", "NEXT: writer", "FINAL: 1"]

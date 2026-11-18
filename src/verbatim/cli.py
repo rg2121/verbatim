@@ -366,21 +366,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     team_parser = subparsers.add_parser(
         "team",
-        help="Answer through a shared evidence board that decides what runs next",
+        help="Answer through v2's lead, which splits the question into parts, has each researched "
+             "and one tested by the skeptic, then has the writer answer",
     )
     team_parser.add_argument("question")
     team_parser.add_argument("--state", type=Path, default=config.STATE_PATH)
     team_parser.add_argument("--model", default=config.EMBEDDING_MODEL)
     team_parser.add_argument(
         "--llm",
-        help="Ollama model for every role without its own OLLAMA_MODEL_WRITER, _PLANNER, "
-             "_DESCRIBER or _REFLECTOR (default: $OLLAMA_MODEL or the first local model)",
+        help="Ollama model for every role without its own OLLAMA_MODEL_<ROLE> "
+             "(default: $OLLAMA_MODEL or the first local model)",
     )
     team_parser.add_argument("--tasks", type=int, default=3,
-                             help="Most tasks the coordinator may create")
+                             help="Most parts the lead may split the question into")
     team_parser.add_argument("--needs", type=int, default=2,
-                             help="Passages a task wants before it is satisfied")
-    team_parser.add_argument("--max-steps", type=int, default=12)
+                             help="Passages a part wants before it is established")
+    team_parser.add_argument("--max-steps", type=int, default=12, help="The lead's turns")
 
     index_parser = subparsers.add_parser("index", help="Reconcile the vector index")
     index_parser.add_argument("--state", type=Path, default=config.STATE_PATH)
@@ -1134,27 +1135,7 @@ def run() -> None:
         return
 
     if args.command == "team":
-        from verbatim.team import run_team
-
-        embedder = FastEmbedEmbedder(model_name=args.model)
-        completion = RoleCompletion(args.llm)
-        with CorpusStore(args.state) as corpus, record_run(
-            corpus, "team", question=args.question, tasks=args.tasks, llm=args.llm
-        ) as run:
-            report = run_team(
-                corpus, embedder, completion,
-                lambda system, user: completion.complete_text(system, user),
-                args.question, max_tasks=args.tasks, needs=args.needs,
-                max_steps=args.max_steps,
-            )
-            run.record(
-                tasks=len(report.state.tasks),
-                evidence=len(report.state.evidence),
-                decisions=len(report.state.decisions),
-                redirections=report.redirections,
-            )
-        print(report.render())
-        print(f"\n  {_usage_footer(completion)}")
+        _team_run(args)
         return
 
     if args.command == "gaps":
@@ -1962,8 +1943,7 @@ def _ask(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     from uuid import uuid4
 
     from verbatim.agents import graphs
-    from verbatim.agents.runtime import RunInProgress, checkpoints, holding
-    from verbatim.agents.scoped import ScopedCorpus
+    from verbatim.agents.runtime import checkpoints
 
     if args.supervisor is not None:
         raise SystemExit("error: --supervisor is gone: v2 answers through one supervisor, its Lead. "
@@ -2012,39 +1992,78 @@ def _ask(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
         else:
             thread, question = uuid4().hex[:12], args.question
             settings = ask_settings(args)
-        try:  # before anything is recorded: a run going on elsewhere is refused, not failed
-            held.enter_context(holding(saver, thread))
-        except RunInProgress as error:
-            raise SystemExit(f"error: {error}") from None
-        if args.resume is not None:
-            print(f"going on with run {thread}: {question}", file=sys.stderr)
-        scope = ScopedCorpus(corpus)
-        deps = graphs.ask_deps(settings, scope, FastEmbedEmbedder(model_name=settings["model"]),
-                               RoleCompletion(settings["llm"]))
-        with record_run(corpus, "ask", model=settings["model"], llm=settings["llm"],
-                        passages=settings["passages"], thread=thread,
-                        resumed=args.resume is not None) as recorded:
-            try:
-                outcome = graphs.run(question, deps, saver=saver, thread_id=thread, settings=settings,
-                                     resume=args.resume is not None)
-            except KeyboardInterrupt:
-                print(f"\nstopped: go on with `verbatim ask --resume {thread}`", file=sys.stderr)
-                raise SystemExit(130) from None
-            drafts = outcome.state.get("drafts", [])
-            matches = graphs.shown_passages(scope, outcome)
-            evidence = describe_evidence(corpus, question, matches, subject=outcome.state.get("subject"),
-                                         closeness=outcome.state.get("closeness"))
-            answer = outcome.answer
-            recorded.record(status=outcome.status, attempts=len(drafts), calls=spent(outcome.ledger).calls,
-                            passages=len(matches), papers=len({m.chunk.arxiv_id for m in matches}),
-                            citations=len(answer.citations) if answer else 0,
-                            rejected=len(answer.rejected) if answer else 0,
-                            declined=answer.declined if answer else outcome.status == ABSTAINED)
-            _print_outcome(outcome, evidence)
-            if outcome.error is not None:
-                # As v1 failed: recorded as a failure, and the command exits with it.
-                print(f"  the run is saved: go on with `verbatim ask --resume {thread}`", file=sys.stderr)
-                raise outcome.error
+        _go(corpus, saver, held, thread, question, settings, resumed=args.resume is not None)
+
+
+def _go(corpus: CorpusStore, saver: Any, held: Any, thread: str, question: str, settings: dict[str, Any], *,
+        resumed: bool) -> None:
+    """Run a v2 run asked with `settings` (an ask's or a team's) on `thread`, or go
+    on with it, and show it: held before anything is recorded, so a run going on
+    elsewhere is refused, not failed; recorded in the runs table as its command."""
+    from verbatim.agents import graphs
+    from verbatim.agents.runtime import RunInProgress, holding
+    from verbatim.agents.scoped import ScopedCorpus
+
+    try:
+        held.enter_context(holding(saver, thread))
+    except RunInProgress as error:
+        raise SystemExit(f"error: {error}") from None
+    if resumed:
+        print(f"going on with run {thread}: {question}", file=sys.stderr)
+    scope = ScopedCorpus(corpus)
+    deps = graphs.ask_deps(settings, scope, FastEmbedEmbedder(model_name=settings["model"]),
+                           RoleCompletion(settings["llm"]))
+    team = settings.get("team")
+    with record_run(corpus, "team" if team else "ask", model=settings["model"], llm=settings["llm"],
+                    passages=settings["passages"], thread=thread, resumed=resumed,
+                    **({"tasks": team["tasks"]} if team else {})) as recorded:
+        try:
+            outcome = graphs.run(question, deps, saver=saver, thread_id=thread, settings=settings, resume=resumed)
+        except KeyboardInterrupt:
+            print(f"\nstopped: go on with `verbatim ask --resume {thread}`", file=sys.stderr)
+            raise SystemExit(130) from None
+        drafts = outcome.state.get("drafts", [])
+        matches = graphs.shown_passages(scope, outcome)
+        evidence = describe_evidence(corpus, question, matches, subject=outcome.state.get("subject"),
+                                     closeness=outcome.state.get("closeness"))
+        answer = outcome.answer
+        recorded.record(status=outcome.status, attempts=len(drafts), calls=spent(outcome.ledger).calls,
+                        passages=len(matches), papers=len({m.chunk.arxiv_id for m in matches}),
+                        citations=len(answer.citations) if answer else 0,
+                        rejected=len(answer.rejected) if answer else 0,
+                        declined=answer.declined if answer else outcome.status == ABSTAINED)
+        _print_outcome(outcome, evidence, team=team is not None)
+        if outcome.error is not None:
+            # As v1 failed: recorded as a failure, and the command exits with it.
+            print(f"  the run is saved: go on with `verbatim ask --resume {thread}`", file=sys.stderr)
+            raise outcome.error
+
+
+def team_settings(args: argparse.Namespace) -> dict[str, Any]:
+    """A team run's settings: ask's defaults for everything team has no flag for,
+    its corpus and models, and its --tasks, --needs and --max-steps. (The question
+    is not a setting, and is kept out of ask's parser, which would read one that
+    starts with a dash as a flag.)"""
+    asked = build_parser().parse_args(["ask", "--state", str(args.state), "--model", args.model,
+                                       *(["--llm", args.llm] if args.llm else [])])
+    return ask_settings(asked) | {"team": {"tasks": args.tasks, "needs": args.needs, "max_steps": args.max_steps}}
+
+
+def _team_run(args: argparse.Namespace) -> None:
+    """`verbatim team`: v2's Lead, asked to split the question into parts and
+    research each, with a skeptic on what most needs testing, then the writer
+    (graphs.TEAM_INSTRUCTION). It is shown, saved and resumed as an ask is."""
+    from contextlib import ExitStack
+    from uuid import uuid4
+
+    from verbatim.agents.runtime import checkpoints
+
+    for flag, value in (("--tasks", args.tasks), ("--needs", args.needs), ("--max-steps", args.max_steps)):
+        if value < 1:
+            raise SystemExit(f"error: {flag} must be at least 1")
+    with (CorpusStore(args.state) as corpus, checkpoints(config.CHECKPOINTS_PATH) as saver,
+          ExitStack() as held):
+        _go(corpus, saver, held, uuid4().hex[:12], args.question, team_settings(args), resumed=False)
 
 
 def _list_stopped(state: Path) -> None:
@@ -2066,6 +2085,7 @@ def _list_stopped(state: Path) -> None:
         spent_so_far = "still going" if item.running else f"{item.calls} model call{'s' if item.calls != 1 else ''}"
         read = item.settings.get("state")
         print(f"{item.thread}  {item.saved.astimezone():%Y-%m-%d %H:%M}  {spent_so_far}  {item.question}"
+              + ("  (team)" if item.settings.get("team") else "")
               + ("  (corpus not recorded)" if read is None else f"  (read {read})" if read != here else ""))
 
 
@@ -2083,10 +2103,11 @@ def _discard_stopped(threads: Sequence[str]) -> None:
             print(f"discarded {thread}")
 
 
-def _print_outcome(outcome: Any, evidence: Any) -> None:
+def _print_outcome(outcome: Any, evidence: Any, *, team: bool = False) -> None:
     """A result as `ask` shows it: its mark if not complete (I2), the answer, its
     references and what it rests on, as v1 shows them, which agents made the
-    calls, and what the run cost, from its ledger (I5)."""
+    calls, and what the run cost, from its ledger (I5). A team run says, as v1's
+    team did, how many citations rest on a passage only the skeptic found."""
     mark = marking(outcome.status)
     if mark:
         print(f"[{mark}] {outcome.reason}".rstrip())
@@ -2107,8 +2128,19 @@ def _print_outcome(outcome: Any, evidence: Any) -> None:
         for item in answer.rejected:
             print(f"\n! rejected citation ({item.reason}): {item.quoted_text[:80]!r}")
         _flag_quotations(answer)
+    if team and answer is not None:
+        only, cited = from_skeptic(outcome.state.get("board", []), answer)
+        print(f"\n  {only} of {cited} citation{'s' * (cited != 1)} rest on a passage only the skeptic found")
     print(f"\n  the team: {_team(outcome.ledger)}")
     print(f"  {_spent_footer(spent(outcome.ledger))}")
+
+
+def from_skeptic(board: Sequence[Any], answer: Any) -> tuple[int, int]:
+    """The citations resting on a passage only the skeptic found (its finds alone
+    are adversarial), and every citation: v1's team reported the same share."""
+    adversarial = {evidence.chunk_id for evidence in board if not evidence.direct}
+    cited = [citation.chunk_id for citation in answer.citations]
+    return sum(chunk in adversarial for chunk in cited), len(cited)
 
 
 def _team(ledger: Sequence[Step]) -> str:

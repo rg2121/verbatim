@@ -57,7 +57,7 @@ class AgentSpec:
     tools: tuple[str, ...]
     max_steps: int = 4
     stance: str = "direct"
-    brief_from: str = "brief"
+    brief_from: str = "briefs"
     last_turn: str = ""
 
 

@@ -4,8 +4,8 @@ The worker is a copy of the CLI's command paths, kept out of the CLI so v1 is no
 edited before it is pinned. A copy can drift, so each arm runs here beside the
 CLI on one scripted model and one fixture corpus, and both must make the same
 model calls in the same order and hand the same arguments to the same library
-functions. On the v2 branch a command the team has taken over (ask, from M3) is
-compared at the pinned commit only, where the v1 arm runs.
+functions. On the v2 branch a command the team has taken over (ask from M3, team
+from M4) is compared at the pinned commit only, where the v1 arm runs.
 """
 
 from __future__ import annotations
@@ -202,25 +202,25 @@ def test_ask_makes_v1s_plain_ask_calls_with_reflection_on(corpus_path, monkeypat
     assert result["answer"]["citations"]
 
 
-def test_team_makes_the_calls_the_cli_makes(corpus_path, monkeypatch) -> None:
-    import verbatim.cli as cli
+def test_team_makes_v1s_team_calls_with_the_clis_defaults(corpus_path, monkeypatch) -> None:
+    # On the v2 branch the CLI's team answers through v2's Lead (M4), so the worker is
+    # no longer compared with it here. That it makes the CLI's calls was shown at the
+    # pinned commit, where the v1 arm runs (this test there); here it still runs v1's
+    # team, with the defaults it copied from v1's CLI, reflection on.
     import verbatim.team as team
 
-    real = team.run_team
-    via_cli = Log()
-    patch_clients(monkeypatch, via_cli, cli)
-    monkeypatch.setattr(team, "run_team", recording(via_cli, "run_team", real))
-    run_cli(monkeypatch, ["team", QUESTION, "--state", str(corpus_path)])
-
+    monkeypatch.setattr(config, "REFLECT", True)  # shipped default; the suite turns it off
     via_worker = Log()
     patch_clients(monkeypatch, via_worker, v1_arms)
-    monkeypatch.setattr(v1_arms, "run_team", recording(via_worker, "run_team", real))
+    monkeypatch.setattr(v1_arms, "run_team", recording(via_worker, "run_team", team.run_team))
     with CorpusStore(corpus_path) as corpus:
         result = worker(corpus).team({"question": QUESTION})
 
-    assert via_cli.calls and via_worker.calls == via_cli.calls
-    assert via_worker.library == via_cli.library
-    assert Counter(via_worker.inits) == Counter(via_cli.inits)
+    assert [call[0] for call in via_worker.calls] == [
+        "complete_text", "complete_text", "complete", "revise", "complete", "revise"]
+    [(name, _, options)] = via_worker.library
+    assert name == "run_team" and dict(options) == {
+        "max_tasks": v1_arms.TEAM_TASKS, "needs": v1_arms.TEAM_NEEDS, "max_steps": v1_arms.TEAM_MAX_STEPS}
     assert result["passages"]
 
 
