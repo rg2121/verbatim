@@ -1253,45 +1253,148 @@ def test_with_nothing_to_write_from_a_run_that_writes_first_may_research_first(s
     assert "STEPS YOU CAN QUEUE: researcher, skeptic, writer, verifier\n" in model.calls[0][2]
 
 
-@pytest.mark.parametrize("more", [
-    "NEXT: skeptic\nCLAIM: the model translates well",
-    "NEXT: writer",  # the third trial: the writer with no passages named, then
-    "INSPECT: {first}",  # INSPECT; both refused, it ended in a protocol failure
-    "NEXT: writer\nPASSAGES: {first}",
-])
-def test_once_an_attempt_is_clean_a_plain_ask_may_only_return_an_attempt_or_abstain(store, more: str) -> None:
+# -- after the M3c and M4a pilots: v1's two moves, and a team run that researches once ---------
+
+
+def test_a_run_that_takes_v1s_moves_returns_a_clean_attempt_without_asking_the_lead(store) -> None:
+    # The M3c pilot: after 37 clean first attempts the Lead abstained in 7, which v1 answered.
     first = chunk_of(store, FIRST)
-    model = Model("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)),
-                  more.format(first=first), "FINAL: 1")
-    outcome = ask(store, model, plain=True)
+    model = Model("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)))
+    outcome = ask(store, model, v1_moves=True)
     assert outcome.status == COMPLETE and outcome.returned == 1
-    assert model.calls[3][2].endswith("Research is over: attempt 1 may be returned and the check found nothing to "
-                                      "fix in it. Return it with FINAL: 1 if it answers the question, or ABSTAIN: "
-                                      "with the reason if it does not.\nStart your reply with one decision line: "
-                                      "FINAL: or ABSTAIN:.")
-    assert "research is over" in model.calls[4][2]  # what it asked for went back to it
-    assert [s.name for s in outcome.ledger if s.kind == "model"] == ["describer", "lead", "writer", "lead", "lead"]
+    assert outcome.reason == "attempt 1 may be returned and the check found nothing to fix in it"
+    assert [s.name for s in outcome.ledger if s.kind == "model"] == ["describer", "lead", "writer"]
+    assert sum(s.kind == "decision" for s in outcome.ledger) == 1  # code's return is not the Lead's decision
+    # Nor is it a turn: a clean attempt is returned though the Lead's turns are spent.
+    model = Model("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)))
+    assert ask(store, model, v1_moves=True, max_turns=1).status == COMPLETE
+    # Without v1's moves (ask --plan, --tools, --deep) the Lead returns it.
+    model = Model("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1")
+    outcome = ask(store, model)
+    assert outcome.returned == 1 and outcome.reason == ""
+    assert [s.name for s in outcome.ledger if s.kind == "model"] == ["describer", "lead", "writer", "lead"]
 
 
-def test_nothing_queued_runs_after_a_clean_attempt_in_a_plain_ask(store) -> None:
+def test_nothing_queued_runs_after_a_clean_attempt_in_a_run_that_takes_v1s_moves(store) -> None:
     first = chunk_of(store, FIRST)
     clean = cite(f"{GOOD} [1].", (1, first, GOOD))
-    for queued in ("NEXT: writer, verifier", "NEXT: writer, writer"):
-        model = Model("Machine translation results", queued, clean, "FINAL: 1")
-        outcome = ask(store, model, plain=True)
+    for queued in ("NEXT: writer, verifier", "NEXT: writer, writer", "NEXT: writer, researcher\nBRIEF: more"):
+        model = Model("Machine translation results", queued, clean)
+        outcome = ask(store, model, v1_moves=True)
         assert outcome.status == COMPLETE and outcome.returned == 1
-        assert [s.name for s in outcome.ledger if s.kind == "model"] == ["describer", "lead", "writer", "lead"]
-    # Where the rule does not hold (ask --plan, --tools, --deep), the queue runs on.
+        assert [s.name for s in outcome.ledger if s.kind == "model"] == ["describer", "lead", "writer"]
+    # Where they do not hold (ask --plan, --tools, --deep), the queue runs on.
     model = Model("Machine translation results", "NEXT: writer, verifier", clean, "NEXT: done", "FINAL: 1")
     outcome = ask(store, model)
     assert outcome.status == COMPLETE
     assert [s.name for s in outcome.ledger if s.kind == "model"] == ["describer", "lead", "writer", "verifier", "lead"]
-    # An attempt with something to fix leaves the queue as it was: the second writer runs.
+    # An attempt with something to fix leaves the queue as it was: the second writer runs,
+    # and code returns its clean attempt.
     declined = {"answer": "Not said.", "citations": []}
-    model = Model("Machine translation results", "NEXT: writer, writer", declined, clean, "FINAL: 2")
-    outcome = ask(store, model, plain=True)
+    model = Model("Machine translation results", "NEXT: writer, writer", declined, clean)
+    outcome = ask(store, model, v1_moves=True)
     assert outcome.status == COMPLETE and outcome.returned == 2
-    assert [s.name for s in outcome.ledger if s.kind == "model"] == ["describer", "lead", "writer", "writer", "lead"]
+    assert [s.name for s in outcome.ledger if s.kind == "model"] == ["describer", "lead", "writer", "writer"]
+
+
+def test_a_flagged_draft_goes_back_once_whatever_the_verifier_says_in_a_run_that_takes_v1s_moves(store) -> None:
+    # The M3c pilot: the Verifier sent back 6 of 23 flagged first attempts, and 10 of the
+    # other 17 lost P2 to v1, whose reflection repairs every flagged draft once.
+    first = chunk_of(store, FIRST)
+    repaired = cite(f"{GOOD} [1].", (1, first, GOOD))
+    model = Model("Machine translation results", "NEXT: writer", failed_draft(store),
+                  "ACTION: [2] drop\nNEXT: done", repaired)
+    outcome = ask(store, model, v1_moves=True)
+    assert outcome.status == COMPLETE and outcome.returned == 2
+    assert [kind for kind, _, _ in model.calls] == ["judge", "text", "complete", "text", "revise"]
+    assert "Remove CITE [2] and its marker [2]" in model.calls[4][2]  # the Verifier's decision, as a fact
+    # Without v1's moves the Verifier's "done" stands, and the Lead decides.
+    model = Model("Machine translation results", "NEXT: writer", failed_draft(store),
+                  "ACTION: [2] drop\nNEXT: done", "FINAL: 1")
+    outcome = ask(store, model)
+    assert outcome.returned == 1 and [kind for kind, _, _ in model.calls][-2:] == ["text", "text"]
+
+
+def test_a_flagged_draft_goes_back_with_v1s_findings_when_the_verifier_cannot_reply(store) -> None:
+    first = chunk_of(store, FIRST)
+    repaired = cite(f"{GOOD} [1].", (1, first, GOOD))
+    model = Model("Machine translation results", "NEXT: writer", failed_draft(store),
+                  "It looks fine.", "Still fine.", repaired)
+    outcome = ask(store, model, v1_moves=True)
+    assert outcome.status == COMPLETE and outcome.returned == 2
+    assert [kind for kind, _, _ in model.calls] == ["judge", "text", "complete", "text", "text", "revise"]
+    # v1's repair, word for word: what the Verifier sends when it asks for one and decides nothing else.
+    asked = Model("Machine translation results", "NEXT: writer", failed_draft(store),
+                  "ACTION: [2] repair\nNEXT: writer", repaired)
+    assert ask(store, asked, v1_moves=True).returned == 2
+    assert model.calls[5][1:] == asked.calls[4][1:]
+
+
+def test_nothing_goes_back_when_the_verifier_withholds_every_finding(store) -> None:
+    # Its decisions are its own: a failed citation shown as unverified leaves v1's findings nothing to say.
+    model = Model("Machine translation results", "NEXT: writer", failed_draft(store),
+                  "ACTION: [2] keep_unverified\nNEXT: done", "FINAL: 1")
+    outcome = ask(store, model, v1_moves=True)
+    assert outcome.status == COMPLETE and outcome.returned == 1
+    assert [kind for kind, _, _ in model.calls] == ["judge", "text", "complete", "text", "text"]
+
+
+def test_v1s_repair_needs_an_attempt_left_and_the_calls_for_it(store) -> None:
+    # One attempt allowed: the Verifier does not follow, and the Lead judges the draft.
+    model = Model("Machine translation results", "NEXT: writer", failed_draft(store), "FINAL: 1")
+    outcome = ask(store, model, v1_moves=True, budget=Budget(max_attempts=1))
+    assert outcome.returned == 1 and [kind for kind, _, _ in model.calls] == ["judge", "text", "complete", "text"]
+    # A verifier the Lead queues with no attempt left cannot send it back either.
+    model = Model("Machine translation results", "NEXT: writer", failed_draft(store), "NEXT: verifier",
+                  "ACTION: [2] drop\nNEXT: done", "FINAL: 1")
+    outcome = ask(store, model, v1_moves=True, budget=Budget(max_attempts=1))
+    assert outcome.returned == 1 and [kind for kind, _, _ in model.calls][-3:] == ["text", "text", "text"]
+    # Nor without the calls for the repair and the Lead's turn after it (SEND_BACK_CALLS): with 5,
+    # the Verifier does not follow, and the one the Lead queues makes the run's last call.
+    model = Model("Machine translation results", "NEXT: writer", failed_draft(store), "NEXT: verifier",
+                  "ACTION: [2] drop\nNEXT: done")
+    outcome = ask(store, model, v1_moves=True, budget=Budget(max_calls=5))
+    assert outcome.status == BUDGET_EXHAUSTED and outcome.returned == 1
+    assert [kind for kind, _, _ in model.calls] == ["judge", "text", "complete", "text", "text"]
+
+
+def test_a_flagged_repair_is_the_leads_to_judge_in_a_run_that_takes_v1s_moves(store) -> None:
+    # v1 repairs once: a repair the check flags is neither sent back nor returned by code.
+    first = chunk_of(store, FIRST)
+    flagged = cite(f"{GOOD} [1]. Larger ensembles would generalise better across languages.", (1, first, GOOD))
+    model = Model("Machine translation results", "NEXT: writer", failed_draft(store),
+                  "ACTION: [2] drop\nNEXT: done", flagged, "FINAL: 2")
+    outcome = ask(store, model, v1_moves=True)
+    assert outcome.status == COMPLETE and outcome.returned == 2 and outcome.reason == ""
+    assert [kind for kind, _, _ in model.calls][-2:] == ["revise", "text"]
+    # The Lead may send it to the Verifier, whose own decision then stands.
+    model = Model("Machine translation results", "NEXT: writer", failed_draft(store),
+                  "ACTION: [2] drop\nNEXT: done", flagged, "NEXT: verifier", "NEXT: done", "FINAL: 2")
+    outcome = ask(store, model, v1_moves=True)
+    assert outcome.returned == 2 and [kind for kind, _, _ in model.calls].count("revise") == 1
+
+
+def test_once_research_has_run_a_team_run_writes_before_it_researches_again(store) -> None:
+    # The M4a pilot: one team run researched twice before writing and drafted at call 29.
+    first = chunk_of(store, FIRST)
+    model = Model("Machine translation results", "NEXT: researcher\nBRIEF: more on BLEU",
+                  "CALL: search_chunks\nquery: BLEU", "DONE: found the BLEU score",
+                  "NEXT: researcher\nBRIEF: more again", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)))
+    outcome = ask(store, model, research_once=True, v1_moves=True)
+    assert outcome.status == COMPLETE and outcome.returned == 1
+    assert "STEPS YOU CAN QUEUE: researcher, skeptic, writer, verifier\n" in model.calls[1][2]
+    assert ("STEPS YOU CAN QUEUE: writer, verifier; researcher and skeptic after the first attempt\n"
+            in model.calls[4][2])
+    assert "research has run: the writer goes next" in model.calls[5][2]  # what it queued went back to it
+    assert [s.name for s in outcome.ledger if s.kind == "model"] == [
+        "describer", "lead", "researcher", "researcher", "lead", "lead", "writer"]
+    # A note from the writer is not research: a write that could not be read leaves research on offer.
+    from verbatim.answers import FormatError
+
+    model = Model("Machine translation results", "NEXT: writer", FormatError("no", "a"), FormatError("no", "b"),
+                  "ABSTAIN: the writer could not answer")
+    ask(store, model, research_once=True, v1_moves=True)
+    assert "STEPS YOU CAN QUEUE: researcher, skeptic, writer, verifier\n" in model.calls[-1][2]
 
 
 def test_a_research_step_makes_at_most_five_model_calls(store) -> None:

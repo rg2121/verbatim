@@ -141,11 +141,14 @@ Every command takes `--help`: `uv run verbatim <command> --help`.
 
 **Options for `ask`:** a lead agent answers through a small team (a researcher, a
 skeptic, the writer and a verifier) on a budget of 12 model calls. The writer
-answers first, from the opening search, and the team researches only after that
-answer, if it falls short; `--deep` gives it 30 calls and lets it research first.
-`--plan` asks it to split the question and research each part; `--tools`
-tells it the catalogue may answer better than passages (what is recent, a named
-paper); `--arxiv-id` answers from one paper, with no research. `--max-per-paper`
+answers first, from the opening search. As in v1, an answer the quote check finds
+nothing to fix in is returned at once, and one it flags goes back to the writer
+once to be repaired; the team researches only after that, if the answer still
+falls short. `--deep` gives it 30 calls and lets it research first. `--plan` asks
+it to split the question and research each part; `--tools` tells it the
+catalogue may answer better than passages (what is recent, a named paper); with
+these three the lead also decides when an answer is done and whether to repair
+it. `--arxiv-id` answers from one paper, with no research. `--max-per-paper`
 caps passages per paper (default 3), `--no-rerank` skips the reranker, and these
 reach every search the team makes; `--llm` picks the Ollama model. A result that
 is not complete says so on its first line. A run stopped with Ctrl-C or a failure
@@ -156,7 +159,8 @@ running is neither resumed nor deleted.
 **`team`** asks the same lead to split the question into at most `--tasks` parts
 (default 3), give each a researcher and have the skeptic test one, wanting
 `--needs` passages a part (default 2), on 30 calls; `--max-steps` caps its turns
-(default 12). A team run is resumed, listed and deleted with `ask`'s flags.
+(default 12). It researches once, then writes, and returns or repairs the answer
+as `ask` does. A team run is resumed, listed and deleted with `ask`'s flags.
 
 **`report`** plans three to five section questions and answers each through the
 same verified path. `--agents` retries a section that fails verification with a

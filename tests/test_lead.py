@@ -166,16 +166,6 @@ def test_steps_kept_for_after_the_first_attempt_are_named_as_such() -> None:
     assert "STEPS YOU CAN QUEUE: writer, researcher\n" in view()
 
 
-def test_once_research_is_over_the_lead_is_told_why_and_that_it_may_only_return_or_abstain() -> None:
-    shown = view(steps=(), research_over=2, last_call=True)
-    assert shown.endswith(
-        "\n\nResearch is over: attempt 2 may be returned and the check found nothing to fix in it. Return it "
-        "with FINAL: 2 if it answers the question, or ABSTAIN: with the reason if it does not.\n"
-        "Start your reply with one decision line: FINAL: or ABSTAIN:.")
-    assert "STEPS YOU CAN QUEUE" not in shown and "LAST MODEL CALL" not in shown
-    assert "NOTES (written by other agents):" in shown and "LIMITS: 9 model calls" in shown  # the facts stay
-
-
 def test_the_lead_is_told_the_most_a_research_step_costs() -> None:
     from verbatim.agents.contract import RESEARCH_CALLS
     from verbatim.agents.roster import LEAD_SYSTEM

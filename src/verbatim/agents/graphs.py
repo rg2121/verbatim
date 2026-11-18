@@ -5,7 +5,9 @@
 - opening (code): v1's plain-ask search, through the scope, and v1's subject
   check, which the Lead reads as a fact.
 - lead (agent): queues steps, inspects passages, returns an attempt or abstains.
-  It is consulted again when its queue ends or a step reports a problem.
+  It is consulted again when its queue ends or a step reports a problem. In a
+  plain ask and a team run code takes v1's two moves (Deps.v1_moves): it returns
+  a clean attempt without asking, and sends a flagged fresh draft back once.
 - researcher, skeptic (agents): search for what the Lead's BRIEF or CLAIM asks,
   adding what they find to the board.
 - writer (agent): drafts with v1's prompt, or repairs. By default it is given the
@@ -65,6 +67,7 @@ from verbatim.agents.contract import (
     RESEARCH_STEPS,
     TERMINAL_STATES,
     clean_attempts,
+    code_returns,
     first_by_rank,
     lead_action_refused,
     skeptic_claims,
@@ -150,10 +153,17 @@ class Deps:
     max_turns: int = MAX_LEAD_TURNS  # the Lead's turns: a step cap (team --max-steps)
     needs: int | None = None  # passages a part wants, for each research brief (team --needs)
     # A plain ask (not --plan, --tools or --deep), after the M3b trial and its re-trials:
-    # it writes from the opening search before it researches, and once an attempt may
-    # be returned with nothing to fix, the Lead may only return an attempt or abstain
-    # (contract.lead_action_refused), and nothing it queued runs after that attempt.
+    # it writes from the opening search before it researches (contract.lead_action_refused).
     plain: bool = False
+    # v1's two fixed moves, in a plain ask and a team run, after the M3c and M4a pilots:
+    # code returns a clean attempt (contract.code_returns), and nothing queued runs after
+    # it; and a fresh draft the check flags goes back for one repair, whatever the
+    # Verifier says of the draft as a whole: its decisions on each citation stand, and
+    # if its replies cannot be used the repair is sent v1's findings.
+    v1_moves: bool = False
+    # A team run, after the M4a pilot: once research has run, it writes before it
+    # researches again.
+    research_once: bool = False
 
 
 # How v1's ask flags map to a run (plan: "How v1 flags map to v2"). The budgets
@@ -189,6 +199,7 @@ def ask_deps(settings: Mapping[str, Any], scope: ScopedCorpus, embedder: Any, mo
         ranking["reranker"] = None
     one_paper = settings.get("arxiv_id")
     team = settings.get("team")  # a team run's --tasks, --needs and --max-steps
+    plain = not (settings["plan"] or settings["tools"] or settings["deep"] or team)
     instructions = [*([PLAN_INSTRUCTION] if settings["plan"] else []),
                     *([TOOLS_INSTRUCTION] if settings["tools"] else []),
                     *([ONE_PAPER_INSTRUCTION.format(arxiv_id=one_paper)] if one_paper else []),
@@ -204,7 +215,7 @@ def ask_deps(settings: Mapping[str, Any], scope: ScopedCorpus, embedder: Any, mo
                 instructions=tuple(instructions),
                 max_turns=team["max_steps"] if team else MAX_LEAD_TURNS,
                 needs=team["needs"] if team else None,
-                plain=not (settings["plan"] or settings["tools"] or settings["deep"] or team))
+                plain=plain, v1_moves=plain or bool(team), research_once=bool(team))
 
 
 class AskState(TypedDict, total=False):
@@ -363,23 +374,26 @@ def opening(state: AskState, runtime: Runtime[Deps]) -> Command:
 
 def lead(state: AskState, runtime: Runtime[Deps]) -> Command:
     deps = runtime.context
+    drafts = state.get("drafts", [])
+    attempts = [draft.attempt for draft in drafts]
+    if deps.v1_moves and (settled := code_returns(attempts)) is not None:
+        return _finish(COMPLETE, {"returned": settled},
+                       f"attempt {settled} may be returned and the check found nothing to fix in it")
     ledger = state.get("ledger", [])
     turns = sum(step.kind == DECISION for step in ledger)
     if turns >= deps.max_turns:
         return _finish(BUDGET_EXHAUSTED, {}, f"the Lead took its {deps.max_turns} turns")
-    drafts = state.get("drafts", [])
     board = state.get("board", [])
     left = _attempts_left(deps, drafts)
     default = writer_default(state.get("opening", []), board)
     citations = state.get("citations", [])
     listed = board_shown(board, default, {record.chunk_id for record in citations})
     research = _research_calls(deps, ledger, after=1) if set(deps.steps) & set(RESEARCH_STEPS) else None
-    # Research the budget cannot run is not on offer, nor, in a run that writes first,
+    # Research the budget cannot run is not on offer, nor, in a run that writes next,
     # before the first attempt; the contract says why, if asked for.
     affordable = research is None or research >= RESEARCH_MIN
-    attempts = [draft.attempt for draft in drafts]
-    first = deps.plain and not drafts and bool(board)
-    done = clean_attempts(attempts) if deps.plain else ()  # once one is clean: FINAL or ABSTAIN
+    researched = any(note.agent in RESEARCH_STEPS for note in state.get("notes", []))
+    first = not drafts and bool(board) and (deps.plain or (deps.research_once and researched))
     offered = tuple(step for step in deps.steps if step not in RESEARCH_STEPS or (affordable and not first))
     later = tuple(step for step in deps.steps if step in RESEARCH_STEPS and affordable and first)
     meter = _meter(deps, deps.model.for_role("lead"), ledger, "lead")
@@ -392,15 +406,15 @@ def lead(state: AskState, runtime: Runtime[Deps]) -> Command:
         answers={draft.number: _shown(deps.scope, draft, citations).text for draft in drafts},
         instructions=deps.instructions, shape=question_shape(state["question"]),
         last_call=_calls_left(deps, ledger) == 1 and bool(drafts), later=later,
-        research_over=done[0] if done else None, research=research_found(state.get("notes", []), board),
-        needs=deps.needs)
+        research=research_found(state.get("notes", []), board), needs=deps.needs)
     ids = {evidence.chunk_id for evidence in board}
     facts = LeadFacts(question=state["question"], board=tuple(board_order(board)), writer_default=default,
                       attempts=tuple(attempts), subject=state.get("subject"), closeness=state.get("closeness"))
     try:
         action = deps.policy.decide(view, facts, lambda action: lead_action_refused(
             action, board=ids, attempts=attempts, steps=deps.steps, attempts_left=left,
-            research_calls=_research_calls(deps, [*ledger, *meter.steps]), plain=deps.plain),
+            research_calls=_research_calls(deps, [*ledger, *meter.steps]), plain=deps.plain,
+            research_once=deps.research_once, researched=researched),
             meter.complete_text)
     except OutOfBudget as stop:
         return _finish(BUDGET_EXHAUSTED, {"ledger": meter.steps}, _out_of(deps, [*ledger, *meter.steps], stop))
@@ -453,8 +467,8 @@ def writer(state: AskState, runtime: Runtime[Deps]) -> Command:
     checked = check(number, brief, payload, matches, papers)
     update.update(drafts=[checked.draft], citations=list(checked.records))
     get_stream_writer()({"event": "drafted", "attempt": number})
-    if deps.plain and clean_attempts([*(draft.attempt for draft in drafts), checked.draft.attempt]):
-        return Command(goto="lead", update={**update, "queue": []})  # nothing queued runs after a clean one
+    if deps.v1_moves and clean_attempts([*(draft.attempt for draft in drafts), checked.draft.attempt]):
+        return Command(goto="lead", update={**update, "queue": []})  # nothing queued runs: code returns it
     # The Verifier follows where a repair could: an attempt left, and the calls for
     # it, the repair and the Lead's turn after.
     calls = _calls_left(deps, [*state.get("ledger", []), *meter.steps])
@@ -486,9 +500,15 @@ def verifier(state: AskState, runtime: Runtime[Deps]) -> Command:
     except OutOfBudget as stop:
         return _finish(BUDGET_EXHAUSTED, {"ledger": meter.steps},
                        _out_of(deps, [*state.get("ledger", []), *meter.steps], stop))
+    # v1's move (Deps.v1_moves): a fresh draft the check flags goes back once, when anything is left to send.
+    once = deps.v1_moves and latest.brief.mode == WRITE_MODE
     update: dict[str, Any] = {"ledger": meter.steps, "queue": queue}
     if verification is None:
         note = Note(at=(*meter.at, 0), agent="verifier", text="its replies could not be used, twice")
+        facts = repair_facts(latest, records) if once and repair_fits() else ()  # v1's findings, as v1 sends them
+        if facts:
+            return Command(goto="writer", update={**update, "queue": ["writer"], "notes": [note],
+                                                  "repair": _repair(latest, facts)})
         return Command(goto="lead", update={**update, "queue": [], "notes": [note]})
     decided = decide(records, verification)
     papers = deps.scope.papers_by_id(sorted({match.chunk.arxiv_id for match in matches}))
@@ -497,13 +517,18 @@ def verifier(state: AskState, runtime: Runtime[Deps]) -> Command:
         update["notes"] = [Note(at=(*meter.at, 0), agent="verifier",
                                 text=f"on attempt {latest.number}, asks for research: {verification.research}")]
         queue = []
-    if verification.repair:
-        update["repair"] = WriterBrief(task=latest.brief.task, passage_ids=latest.brief.passage_ids,
-                                       mode=REPAIR_MODE, draft=latest.number,
-                                       repair_facts=repair_facts(latest, decided, verification.decisions))
+    facts = repair_facts(latest, decided, verification.decisions)
+    if verification.repair or (once and facts and repair_fits()):
+        update["repair"] = _repair(latest, facts)
         queue = ["writer", *queue]
     update["queue"] = queue
     return Command(goto=_next(queue), update=update)
+
+
+def _repair(draft: Draft, facts: Sequence[str]) -> WriterBrief:
+    """A repair of `draft`, from its own passages, sent `facts`."""
+    return WriterBrief(task=draft.brief.task, passage_ids=draft.brief.passage_ids, mode=REPAIR_MODE,
+                       draft=draft.number, repair_facts=tuple(facts))
 
 
 def researching(spec: AgentSpec) -> Any:

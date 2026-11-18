@@ -218,8 +218,17 @@ def first_by_rank(attempts: Sequence[Attempt]) -> int | None:
     """What code returns when a run ends incomplete: of the legal attempts, the one
     with the most verified citations, then the fewest failed checks, then the
     fewest unbacked sentences, then the earliest."""
-    legal = set(legal_returns(attempts))
-    ranked = sorted((attempt for attempt in attempts if attempt.number in legal),
+    return _first(attempts, set(legal_returns(attempts)))
+
+
+def code_returns(attempts: Sequence[Attempt]) -> int | None:
+    """What a run that takes v1's moves returns without asking the Lead, as v1
+    returns a draft its check passes: of the clean attempts, the first by rank."""
+    return _first(attempts, set(clean_attempts(attempts)))
+
+
+def _first(attempts: Sequence[Attempt], among: Collection[int]) -> int | None:
+    ranked = sorted((attempt for attempt in attempts if attempt.number in among),
                     key=lambda a: (-a.tally.verified, a.tally.failed, a.tally.unbacked, a.number))
     return ranked[0].number if ranked else None
 
@@ -269,22 +278,18 @@ MAX_INSPECT = 4
 def lead_action_refused(action: Next | Inspect | Final | Abstain, *, board: Collection[str],
                         attempts: Sequence[Attempt], steps: Sequence[str] = LEAD_STEPS,
                         attempts_left: int | None = None, research_calls: int | None = None,
-                        plain: bool = False) -> str | None:
+                        plain: bool = False, research_once: bool = False,
+                        researched: bool = False) -> str | None:
     """Why the Lead may not take `action` now, or None if it may. `board` holds the
     ids of the passages found so far, `attempts` what has been written, `steps`
     the agents this run's Lead can send work to, `attempts_left` the writer
     attempts the budget still allows, and `research_calls` the model calls
     research could spend (None: no limit). Abstaining is always legal.
 
-    `plain` is a plain ask (not --plan, --tools or --deep), which writes from the
-    opening search before it researches, and stops once an attempt is clean. Its
-    research is legal only once an attempt is written, or when the board holds
-    nothing to write from. Once an attempt may be returned with nothing to fix
-    (clean_attempts), the Lead may only return an attempt or abstain."""
-    if plain and isinstance(action, (Next, Inspect)) and (done := clean_attempts(attempts)):
-        return (f"research is over: attempt {done[0]} may be returned and the check found nothing to fix "
-                f"in it. Return it with FINAL: {done[0]} if it answers the question, or ABSTAIN: with the "
-                "reason if it does not")
+    Until an attempt is written, while the board holds something to write from,
+    research is refused in a plain ask (`plain`: not --plan, --tools or --deep),
+    which writes from the opening search first, and in a team run
+    (`research_once`) once a research step has run (`researched`)."""
     if isinstance(action, Next):
         writers = action.steps.count("writer")
         if attempts_left is not None and writers > attempts_left:
@@ -295,6 +300,9 @@ def lead_action_refused(action: Next | Inspect | Final | Abstain, *, board: Coll
         if research and plain and not attempts and board:
             return ("the writer goes first in this run, from the passages the opening search found: "
                     "queue the writer, and research after its attempt if the attempt falls short")
+        if research and research_once and researched and not attempts and board:
+            return ("research has run: the writer goes next, from what it found. Queue the writer, "
+                    "and research again after its attempt if the attempt falls short")
         if research and research_calls is not None and research_calls < RESEARCH_MIN:
             return ("no model calls are left for research: the rest are kept for a writer step and "
                     "your last decision. Write, or return an attempt with FINAL, or ABSTAIN")

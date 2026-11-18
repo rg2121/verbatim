@@ -90,7 +90,7 @@ def lead_view(question: str, *, subject: str | None, closeness: float | None,
               notes: Sequence[Note], limits: str, steps: Sequence[str], writer_default: int = 0,
               answers: Mapping[int, str] | None = None, hidden: int = 0,
               instructions: Sequence[str] = (), shape: str | None = None, last_call: bool = False,
-              later: Sequence[str] = (), research_over: int | None = None,
+              later: Sequence[str] = (),
               research: Sequence[tuple[str, str, int]] = (), needs: int | None = None) -> str:
     """What the Lead reads before each decision. `board` and `inspected` are
     passage rows (tools.passage_rows), the board's in the order found, each with
@@ -100,9 +100,8 @@ def lead_view(question: str, *, subject: str | None, closeness: float | None,
     shown. Passages, answers and notes are each marked as data (I7).
     `instructions` are what the asker asked of the run (ask --plan, --tools),
     and `shape` the question's shape by v1's rule, a hint. `last_call` says this
-    decision is the run's last model call. `later` are research steps a plain ask
-    offers once its first attempt is written, and `research_over` the clean attempt
-    that leaves it only FINAL or ABSTAIN (contract.lead_action_refused). `research`
+    decision is the run's last model call. `later` are research steps offered once
+    the first attempt is written (contract.lead_action_refused). `research`
     is each research step's brief with how many passages it found
     (graphs.research_found), and `needs` the passages a part wants (team --needs)."""
     shown = [f"QUESTION: {question}", *(f"ASKED OF YOU: {line}" for line in instructions),
@@ -158,12 +157,6 @@ def lead_view(question: str, *, subject: str | None, closeness: float | None,
         shown += [as_data("passage", row["text"], id=row["chunk_id"]) for row in inspected]
     shown += ["", f"LIMITS: {limits}", "", "NOTES (written by other agents):" if notes else "NOTES: none"]
     shown += [as_data("note", note.text, **{"from": note.agent}) for note in notes]
-    if research_over is not None:
-        shown += ["", f"Research is over: attempt {research_over} may be returned and the check found nothing "
-                  f"to fix in it. Return it with FINAL: {research_over} if it answers the question, or "
-                  "ABSTAIN: with the reason if it does not.",
-                  "Start your reply with one decision line: FINAL: or ABSTAIN:."]
-        return "\n".join(shown)
     shown += ["", f"STEPS YOU CAN QUEUE: {', '.join(steps)}"
               + (f"; {' and '.join(later)} after the first attempt" if later else ""),
               "Return an attempt with FINAL once one may be returned, the check found nothing to fix "

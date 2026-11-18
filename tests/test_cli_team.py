@@ -47,8 +47,7 @@ def recorded(corpus: Path) -> list[tuple[str, dict, dict]]:
 def test_team_researches_each_part_tests_one_and_answers_as_ask_shows_it(corpus: Path, monkeypatch,
                                                                           capsys) -> None:
     first = chunk_of(corpus, FIRST)
-    model = Model("Machine translation results", *RESEARCH, "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)),
-                  "FINAL: 1")
+    model = Model("Machine translation results", *RESEARCH, "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)))
     team(monkeypatch, corpus, model, QUESTION, "--tasks", "2", "--needs", "3")
     view = model.calls[1][2]
     assert ("ASKED OF YOU: Split the question into the parts that must be established before it can be "
@@ -63,7 +62,7 @@ def test_team_researches_each_part_tests_one_and_answers_as_ask_shows_it(corpus:
     printed = capsys.readouterr().out
     assert printed.startswith(f"{GOOD} [1].\n")
     assert "\n  0 of 1 citation rest on a passage only the skeptic found\n" in printed
-    assert "  the team: describer, lead, researcher (2 calls), skeptic (2 calls), lead, writer, lead" in printed
+    assert "  the team: describer, lead, researcher (2 calls), skeptic (2 calls), lead, writer\n" in printed
     [(command, inputs, outputs)] = recorded(corpus)
     assert command == "team" and inputs["tasks"] == 2 and outputs["status"] == "complete"
 
@@ -98,16 +97,17 @@ def test_a_count_below_one_is_refused(corpus: Path, monkeypatch, flag: str) -> N
 
 def test_a_stopped_team_run_is_listed_as_such_and_resumed_as_a_team(corpus: Path, monkeypatch, capsys) -> None:
     first = chunk_of(corpus, FIRST)
+    declined = {"answer": "Not said.", "citations": []}  # not clean, so the Lead is asked again
     with pytest.raises(SystemExit) as stopped:
-        team(monkeypatch, corpus, Model("Machine translation results", "NEXT: writer", KeyboardInterrupt()),
-             QUESTION, "--tasks", "2")
+        team(monkeypatch, corpus, Model("Machine translation results", "NEXT: writer", declined,
+                                        KeyboardInterrupt()), QUESTION, "--tasks", "2")
     assert stopped.value.code == 130
     thread = capsys.readouterr().err.split("--resume ")[1].split("`")[0]
     ask(monkeypatch, corpus, Model(), "--stopped")
     assert f"{thread}  " in (listed := capsys.readouterr().out) and f"{QUESTION}  (team)" in listed
-    resumed = Model(cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1")
+    resumed = Model("NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)))
     ask(monkeypatch, corpus, resumed, "--resume", thread)
-    assert "at most 2." in resumed.calls[1][2]  # the Lead still reads the team's brief
+    assert "at most 2." in resumed.calls[0][2]  # the Lead still reads the team's brief
     printed = capsys.readouterr().out
     assert printed.startswith(f"{GOOD} [1].\n") and "rest on a passage only the skeptic found" in printed
     assert [command for command, _, _ in recorded(corpus)] == ["team", "team"]
@@ -139,6 +139,8 @@ def test_team_settings_are_asks_with_the_teams_flags(corpus: Path) -> None:
     assert settings == ask_settings(asked) | {"team": {"tasks": 4, "needs": 1, "max_steps": 20}}
     deps = graphs.ask_deps(settings, None, None, None)
     assert (deps.budget, deps.max_turns, deps.needs, deps.plain) == (graphs.TEAM_BUDGET, 20, 1, False)
+    assert deps.v1_moves and deps.research_once  # the M4a pilot: v1's moves, and research once before writing
     assert deps.instructions == (graphs.TEAM_INSTRUCTION.format(tasks=4, needs=1),)
     plain = graphs.ask_deps(ask_settings(asked), None, None, None)
     assert (plain.max_turns, plain.needs) == (graphs.MAX_LEAD_TURNS, None)
+    assert plain.v1_moves and not plain.research_once

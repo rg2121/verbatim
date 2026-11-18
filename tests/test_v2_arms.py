@@ -126,11 +126,11 @@ def test_the_worker_asks_exactly_as_verbatim_ask_does(corpus: Path, worker, monk
 def test_the_record_holds_what_the_scorer_reads_and_what_v2_reports(corpus: Path, worker, tmp_path: Path) -> None:
     first, second = chunk_of(corpus, FIRST), chunk_of(corpus, SECOND)
     record = answer(worker, Named("Machine translation results", "NEXT: writer",
-                                  cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1"))
+                                  cite(f"{GOOD} [1].", (1, first, GOOD))))
     assert {key: record[key] for key in ("set", "arm", "order", "status", "error_kind", "error", "model",
                                          "digest", "calls", "tokens_in", "tokens_out")} == {
         "set": "dev", "arm": "v2", "order": 1, "status": "complete", "error_kind": None, "error": None,
-        "model": "scripted", "digest": "digest-1", "calls": 4, "tokens_in": 40, "tokens_out": 20}
+        "model": "scripted", "digest": "digest-1", "calls": 3, "tokens_in": 30, "tokens_out": 15}
     # The latency gate reads seconds: the whole run, the search's time too, not only the model's.
     assert record["seconds"] > record["model_seconds"] >= 0.0
     assert json.loads(json.dumps(record)) == record  # it goes to the driver as one line of JSON
@@ -138,11 +138,12 @@ def test_the_record_holds_what_the_scorer_reads_and_what_v2_reports(corpus: Path
     assert sorted(record["passages"]) == sorted([first, second])  # the opening search, in rank order
     assert record["subject"] == "Machine translation results" and isinstance(record["closeness"], float)
     assert record["evidence"][0].startswith("Answered from")
-    assert record["team"] == ["describer", "lead", "writer", "lead"]
-    assert record["decisions"] == ["NEXT: writer", "FINAL: 1"]
+    assert record["team"] == ["describer", "lead", "writer"]
+    assert record["decisions"] == ["NEXT: writer"]  # code returned the clean attempt
     assert record["attempts"] == [{"number": 1, "mode": "write", "revises": None, "passages": 2,
                                    "verified": 1, "failed": 0, "unbacked": 0, "uncited": 0}]
-    assert (record["returned"], record["reason"]) == (1, "")
+    assert (record["returned"], record["reason"]) == (
+        1, "attempt 1 may be returned and the check found nothing to fix in it")
     assert record["inspect"] == {"all": 0, "used": 0, "not_accept_after": 0}
     assert record["verifier_decisions"] == {}
     assert record["code"] == v2_arms.code_identity()  # which v2 code wrote it
@@ -161,16 +162,16 @@ def test_each_attempt_at_a_case_is_a_run_of_its_own(corpus: Path, worker) -> Non
 
 
 @pytest.mark.parametrize(("replies", "budget", "decisions", "inspect"), [
-    # An INSPECT with an attempt on the board, followed by returning it. (After a clean
-    # attempt a plain ask may only return or abstain, so the attempt here declines.)
+    # An INSPECT with an attempt on the board, followed by returning it. (Code returns a
+    # clean attempt in a plain ask, so the attempt here declines.)
     (("NEXT: writer", "DECLINE", "INSPECT: {first}", "FINAL: 1"), None,
      ["NEXT: writer", "INSPECT: 1", "FINAL: 1"], {"all": 1, "used": 1, "not_accept_after": 0}),
     # Followed by another attempt: looking changed course.
-    (("NEXT: writer", "DECLINE", "INSPECT: {first}", "NEXT: writer", "DRAFT", "FINAL: 2"), None,
-     ["NEXT: writer", "INSPECT: 1", "NEXT: writer", "FINAL: 2"], {"all": 1, "used": 1, "not_accept_after": 1}),
+    (("NEXT: writer", "DECLINE", "INSPECT: {first}", "NEXT: writer", "DRAFT"), None,
+     ["NEXT: writer", "INSPECT: 1", "NEXT: writer"], {"all": 1, "used": 1, "not_accept_after": 1}),
     # Before the first attempt nothing can be returned, so it cannot show either way.
-    (("INSPECT: {first}", "NEXT: writer\nPASSAGES: {first}", "DRAFT", "FINAL: 1"), None,
-     ["INSPECT: 1", "NEXT: writer (PASSAGES: 1)", "FINAL: 1"], {"all": 1, "used": 0, "not_accept_after": 0}),
+    (("INSPECT: {first}", "NEXT: writer\nPASSAGES: {first}", "DRAFT"), None,
+     ["INSPECT: 1", "NEXT: writer (PASSAGES: 1)"], {"all": 1, "used": 0, "not_accept_after": 0}),
     # The run's last decision: nothing follows it.
     (("NEXT: writer", "DECLINE", "INSPECT: {first}"), Budget(max_calls=4, max_attempts=3),
      ["NEXT: writer", "INSPECT: 1"], {"all": 1, "used": 0, "not_accept_after": 0}),
@@ -196,10 +197,9 @@ def failed_draft(corpus: Path) -> dict:
 def test_the_verifiers_decisions_on_failed_checks_are_counted_and_each_attempt_kept(corpus: Path, worker) -> None:
     first = chunk_of(corpus, FIRST)
     record = answer(worker, Named("Machine translation results", "NEXT: writer", failed_draft(corpus),
-                                  "ACTION: [2] repair\nNEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)),
-                                  "FINAL: 2"))
+                                  "ACTION: [2] repair\nNEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD))))
     assert record["status"] == "complete" and record["verifier_decisions"] == {"repair": 1}
-    assert record["team"] == ["describer", "lead", "writer", "verifier", "writer", "lead"]
+    assert record["team"] == ["describer", "lead", "writer", "verifier", "writer"]
     assert [(a["number"], a["mode"], a["revises"], a["failed"]) for a in record["attempts"]] == [
         (1, "write", None, 1), (2, "repair", 1, 0)]
     assert record["returned"] == 2 and record["shown"]["verified"] == 1
@@ -792,8 +792,7 @@ def test_the_worker_runs_a_teams_case_exactly_as_verbatim_team_does(corpus: Path
     from test_cli_team import RESEARCH, team
 
     first = chunk_of(corpus, FIRST)
-    replies = ("Machine translation results", *RESEARCH, "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)),
-               "FINAL: 1")
+    replies = ("Machine translation results", *RESEARCH, "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)))
     by_cli, by_worker = Model(*replies), Named(*replies)
     asked: list = []
     real = graphs.run
@@ -812,7 +811,7 @@ def test_the_worker_runs_a_teams_case_exactly_as_verbatim_team_does(corpus: Path
     assert by_worker.calls == by_cli.calls  # every model call, word for word
     assert asked[0] == asked[1] and asked[0][0]["team"] == {"tasks": 3, "needs": 2, "max_steps": 12}
     assert record["team"] == ["describer", "lead", "researcher", "researcher", "skeptic", "skeptic", "lead",
-                              "writer", "lead"]
+                              "writer"]
     assert record["research"] == [["researcher", "the BLEU score", 1], ["skeptic", "it translates well", 1]]
     assert record["from_skeptic"] == [0, 1]
-    assert record["decisions"] == ["NEXT: researcher, skeptic", "NEXT: writer", "FINAL: 1"]
+    assert record["decisions"] == ["NEXT: researcher, skeptic", "NEXT: writer"]  # code returned the clean attempt

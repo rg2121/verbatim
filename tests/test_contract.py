@@ -368,29 +368,44 @@ def test_a_run_that_writes_first_researches_only_after_its_first_attempt() -> No
     assert lead_action_refused(Next(("researcher",), briefs=("x",)), board=BOARD, attempts=[]) is None
 
 
-def test_once_an_attempt_is_clean_a_plain_ask_may_only_return_an_attempt_or_abstain() -> None:
-    # The second trial: after a clean first attempt the Lead did more in 4 of 4 runs, and
-    # returned that same attempt in two of them. The third: still offered other passages
-    # and INSPECT, it asked for the writer with none, then for 8 passages, and failed.
-    clean = [Attempt(1, Tally(verified=1, passages=(ID1,)))]
+def test_code_returns_the_clean_attempt_first_by_rank() -> None:
+    # The M3c and M4a pilots: after a clean attempt the local Lead abstained (7 of 37 plain
+    # asks) or worked on (4 of 6 team runs), each time to show that same attempt or none.
+    from verbatim.agents.contract import code_returns
+
+    clean = Tally(verified=1, passages=(ID1,))
+    flagged = Tally(verified=1, failed=1, passages=(ID1,))
+    assert code_returns([]) is None
+    assert code_returns([Attempt(1, flagged)]) is None
+    assert code_returns([Attempt(1, Tally())]) is None  # cites nothing: a decline, not an answer
+    assert code_returns([Attempt(1, flagged), Attempt(2, clean, revises=1)]) == 2
+    # Of two clean ones neither dominates, the earliest (they tie on every count).
+    assert code_returns([Attempt(1, clean), Attempt(2, Tally(verified=1, passages=(ID2,)))]) == 1
+    # One another dominates may not be returned (I10), so it is not clean.
+    assert code_returns([Attempt(1, clean), Attempt(2, Tally(verified=2, passages=(ID1, ID2)))]) == 2
+    # A repair v1's refusals bar is not returned, though its counts are clean.
+    assert code_returns([Attempt(1, flagged), Attempt(2, Tally(verified=1, passages=(ID2,)), revises=1)]) is None
+
+
+def test_once_research_has_run_a_team_run_writes_before_it_researches_again() -> None:
+    # The M4a pilot: one team run researched twice before writing, drafted at call 29 with
+    # no calls left to repair the draft, and abstained.
     flagged = [Attempt(1, Tally(verified=1, failed=1, passages=(ID1,)))]
 
-    def refused(action, attempts, plain=True, left=None) -> str | None:
-        return lead_action_refused(action, board=BOARD, attempts=list(attempts), plain=plain, attempts_left=left)
+    def refused(action: Next, attempts=(), researched=True, research_once=True, board=BOARD) -> str | None:
+        return lead_action_refused(action, board=board, attempts=list(attempts), research_once=research_once,
+                                   researched=researched)
 
-    for more in (Next(("researcher",), briefs=("x",)), Next(("skeptic",), claims=("y",)), Next(("verifier",)),
-                 Next(("writer",)), Next(("writer",), passages=(ID2, ID3)), Inspect((ID1,))):
-        assert refused(more, clean) == (
-            "research is over: attempt 1 may be returned and the check found nothing to fix in it. "
-            "Return it with FINAL: 1 if it answers the question, or ABSTAIN: with the reason if it does not")
-        assert refused(more, flagged) is None  # an attempt with something to fix
-        assert refused(more, clean, plain=False) is None  # ask --plan, --tools, --deep
-    assert "research is over" in refused(Next(("writer",)), clean, left=0)  # the reason that tells it what to do
-    for still in (Final(1), Abstain("off topic")):
-        assert refused(still, clean) is None
-    # It chooses among the legal attempts (I10): another one neither dominates may be returned too.
-    both = [Attempt(1, Tally(verified=2, failed=1, passages=(ID1, ID2))), Attempt(2, Tally(verified=1, passages=(ID3,)))]
-    assert refused(Final(1), both) is None and "research is over: attempt 2" in refused(Inspect((ID1,)), both)
+    for research in (Next(("researcher",), briefs=("x",)), Next(("writer", "researcher"), briefs=("x",)),
+                     Next(("skeptic",), claims=("y",))):
+        assert refused(research) == ("research has run: the writer goes next, from what it found. Queue the "
+                                     "writer, and research again after its attempt if the attempt falls short")
+        assert refused(research, researched=False) is None  # its first round
+        assert refused(research, flagged) is None  # once an attempt is written
+        assert refused(research, research_once=False) is None  # ask --plan, --tools, --deep
+    assert refused(Next(("writer",))) is None
+    # With nothing on the board to write from, research is still the only way on.
+    assert refused(Next(("researcher",), briefs=("x",)), board=set()) is None
 
 
 def test_an_attempt_is_clean_when_it_may_be_returned_and_the_check_found_nothing_to_fix() -> None:

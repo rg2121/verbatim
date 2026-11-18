@@ -65,19 +65,18 @@ def runs(corpus: Path) -> list[dict]:
 
 def test_ask_answers_through_the_team(corpus: Path, monkeypatch, capsys) -> None:
     first = chunk_of(corpus, FIRST)
-    model = Model("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)),
-                  "FINAL: 1")
+    model = Model("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)))
     ask(monkeypatch, corpus, model, QUESTION)
     printed = capsys.readouterr().out
     assert printed.startswith(f"{GOOD} [1].\n")  # complete: no mark
     assert "\nReferences\n" in printed and "2608.11111" in printed
-    assert "  the team: describer, lead, writer, lead" in printed
-    assert "  4 model calls, 40 tokens in, 20 out" in printed
+    assert "  the team: describer, lead, writer\n" in printed  # code returns the clean attempt (the M3c pilot)
+    assert "  3 model calls, 30 tokens in, 15 out" in printed
     with checkpoints(config.CHECKPOINTS_PATH) as saver:
         assert graphs.latest_thread(saver) is None  # a finished run keeps no checkpoint
     [recorded] = runs(corpus)
     assert recorded["ok"] == 1
-    assert recorded["outputs"] == {"status": "complete", "attempts": 1, "calls": 4, "passages": 2,
+    assert recorded["outputs"] == {"status": "complete", "attempts": 1, "calls": 3, "passages": 2,
                                    "papers": 2, "citations": 1, "rejected": 0, "declined": False}
 
 
@@ -104,10 +103,10 @@ def test_a_failed_run_is_marked_fails_the_command_and_can_be_resumed(corpus: Pat
     assert "go on with `verbatim ask --resume" in captured.err
     [recorded] = runs(corpus)
     assert recorded["ok"] == 0 and recorded["outputs"]["status"] == "error"
-    resumed = Model(cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1")
+    resumed = Model(cite(f"{GOOD} [1].", (1, first, GOOD)))
     ask(monkeypatch, corpus, resumed, "--resume")
     assert capsys.readouterr().out.startswith(f"{GOOD} [1].\n")
-    assert [kind for kind, _, _ in resumed.calls] == ["complete", "text"]
+    assert [kind for kind, _, _ in resumed.calls] == ["complete"]
 
 
 def test_a_stopped_run_is_resumed_with_the_settings_it_was_asked_with(corpus: Path, monkeypatch, capsys) -> None:
@@ -158,13 +157,14 @@ def test_by_default_the_team_answers_on_a_small_budget_searching_as_v1(corpus: P
     assert deps.retrieval == {**ranking, "include_references": False}
     assert deps.subject_check and seen["llm"] is None and seen["resume"] is False
     assert deps.plain  # the M3b trial: a plain ask writes before it researches
+    assert deps.v1_moves and not deps.research_once  # the M3c pilot: it takes v1's two moves
     assert seen["settings"]["passages"] == config.ASK_PASSAGES and seen["settings"]["deep"] is False
 
 
 @pytest.mark.parametrize(("flags", "check"), [
-    (["--deep"], lambda deps: deps.budget == graphs.DEEP_BUDGET and not deps.plain),
-    (["--plan"], lambda deps: deps.instructions == (graphs.PLAN_INSTRUCTION,) and not deps.plain),
-    (["--tools"], lambda deps: deps.instructions == (graphs.TOOLS_INSTRUCTION,) and not deps.plain),
+    (["--deep"], lambda deps: deps.budget == graphs.DEEP_BUDGET and not (deps.plain or deps.v1_moves)),
+    (["--plan"], lambda deps: deps.instructions == (graphs.PLAN_INSTRUCTION,) and not (deps.plain or deps.v1_moves)),
+    (["--tools"], lambda deps: deps.instructions == (graphs.TOOLS_INSTRUCTION,) and not (deps.plain or deps.v1_moves)),
     (["--no-rerank"], lambda deps: deps.search["reranker"] is None and deps.retrieval["reranker"] is None),
     (["--no-graph"], lambda deps: not deps.search["use_graph"] and not deps.retrieval["use_graph"]),
     (["--use-compare"], lambda deps: deps.search["use_compare"] and deps.retrieval["use_compare"]),
