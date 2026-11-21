@@ -535,6 +535,42 @@ def test_a_decision_on_a_marker_with_no_cite_line_decides_what_goes_back(passage
     assert any(CLAIM in fact for fact in facts(DROP))  # the uncited claim still goes back
 
 
+def test_a_draft_that_goes_back_for_one_repair_keeps_no_failed_citation_unverified(passages) -> None:
+    # The second dev pilot: a failed citation kept as unverified left v1's findings nothing
+    # to send in 5 runs, which then went to the Lead (11 to 28 calls; 3 losses to v1).
+    checks = {1: (PASSED,), 2: (FAILED,)}
+    refused = contract.verification_refused
+    kept = Verification((CitationDecision(2, KEEP_UNVERIFIED),))
+    assert refused(kept, checks) is None
+    assert refused(kept, checks, goes_back=True) == (
+        "[2]: this draft goes back for one repair, as v1's drafts do, so a citation whose check "
+        "failed can only be repair or drop")
+    for decided in ((2, REPAIR), (2, DROP), (1, KEEP)):
+        assert refused(Verification((CitationDecision(*decided),), repair=True), checks, goes_back=True) is None
+    # Going back whatever is decided, its NEXT line changes nothing (the review of option 1).
+    assert refused(Verification((CitationDecision(2, REPAIR),)), checks) is not None
+    assert refused(Verification((CitationDecision(2, REPAIR),)), checks, goes_back=True) is None
+    corpus, matches, papers = passages
+    first, second = ids(matches)
+    written = payload(f"{GOOD} [1]. Dropout was applied [2].", (1, first, GOOD),
+                      (2, second, "Dropout of 0.2 was applied"))
+    checked = check(1, brief(matches), written, matches, papers)
+    texts = passage_texts(matches)
+    model = Recording("ACTION: [2] keep_unverified\nNEXT: done", "ACTION: [2] drop\nNEXT: writer")
+    decision, _ = verify(model.complete_text, checked.draft, checked.records, texts, goes_back=True)
+    assert decision == Verification((CitationDecision(2, DROP),), repair=True)
+    assert "THE DRAFT GOES BACK FOR ONE REPAIR" in model.calls[0][2]
+    assert "can only be repair or drop" in model.calls[1][2]  # the refusal went back with the reply
+    # When no repair fits, nothing goes back, and a failed citation may be kept as unverified.
+    model = Recording("ACTION: [2] keep_unverified\nNEXT: done")
+    decision, _ = verify(model.complete_text, checked.draft, checked.records, texts, goes_back=True,
+                         can_repair=False)
+    assert decision == Verification((CitationDecision(2, KEEP_UNVERIFIED),))
+    assert "THE DRAFT GOES BACK" not in model.calls[0][2] and "CANNOT GO BACK" in model.calls[0][2]
+    # A draft that does not go back is as before.
+    assert "GOES BACK" not in attempts.verifier_view(checked.draft, checked.records, texts)
+
+
 def test_with_no_attempt_left_a_repair_decision_is_refused_whatever_next_says(passages) -> None:
     corpus, matches, papers = passages
     first, second = ids(matches)

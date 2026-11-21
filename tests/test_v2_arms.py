@@ -143,7 +143,7 @@ def test_the_record_holds_what_the_scorer_reads_and_what_v2_reports(corpus: Path
     assert record["attempts"] == [{"number": 1, "mode": "write", "revises": None, "passages": 2,
                                    "verified": 1, "failed": 0, "unbacked": 0, "uncited": 0}]
     assert (record["returned"], record["reason"]) == (
-        1, "attempt 1 may be returned and the check found nothing to fix in it")
+        1, "attempt 1 may be returned, and the check found nothing in it that v1 would repair")
     assert record["inspect"] == {"all": 0, "used": 0, "not_accept_after": 0}
     assert record["verifier_decisions"] == {}
     assert record["code"] == v2_arms.code_identity()  # which v2 code wrote it
@@ -792,7 +792,7 @@ def test_the_worker_runs_a_teams_case_exactly_as_verbatim_team_does(corpus: Path
     from test_cli_team import RESEARCH, team
 
     first = chunk_of(corpus, FIRST)
-    replies = ("Machine translation results", *RESEARCH, "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)))
+    replies = ("Machine translation results", *RESEARCH, cite(f"{GOOD} [1].", (1, first, GOOD)))
     by_cli, by_worker = Model(*replies), Named(*replies)
     asked: list = []
     real = graphs.run
@@ -810,8 +810,7 @@ def test_the_worker_runs_a_teams_case_exactly_as_verbatim_team_does(corpus: Path
     assert record["status"] == "complete" and record["arm"] == "v2"
     assert by_worker.calls == by_cli.calls  # every model call, word for word
     assert asked[0] == asked[1] and asked[0][0]["team"] == {"tasks": 3, "needs": 2, "max_steps": 12}
-    assert record["team"] == ["describer", "lead", "researcher", "researcher", "skeptic", "skeptic", "lead",
-                              "writer"]
+    assert record["team"] == ["describer", "lead", "researcher", "researcher", "skeptic", "skeptic", "writer"]
     assert record["research"] == [["researcher", "the BLEU score", 1], ["skeptic", "it translates well", 1]]
     assert record["from_skeptic"] == [0, 1]
-    assert record["decisions"] == ["NEXT: researcher, skeptic", "NEXT: writer"]  # code returned the clean attempt
+    assert record["decisions"] == ["NEXT: researcher, skeptic"]  # code wrote, then returned the clean attempt

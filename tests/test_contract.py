@@ -305,9 +305,11 @@ def test_the_lead_queues_steps_from_the_roster_with_what_each_needs() -> None:
     assert "no passages" in refused(Next(("writer", "researcher"), briefs=("x",)), board=set())
 
 
-def test_the_lead_inspects_at_most_four_passages_from_the_board() -> None:
+def test_the_lead_inspects_passages_from_the_board() -> None:
     assert lead_action_refused(Inspect((ID1, ID2)), board=BOARD, attempts=[]) is None
-    assert "at most 4" in lead_action_refused(Inspect((ID1,) * 5), board=BOARD, attempts=[])
+    # A longer list is legal: the graph reads four, those not read before first.
+    assert lead_action_refused(Inspect((ID1, ID2, ID3) * 2), board=BOARD, attempts=[]) is None
+    assert "at least one" in lead_action_refused(Inspect(()), board=BOARD, attempts=[])
     assert "not on the board" in lead_action_refused(Inspect(("d" * 16,)), board=BOARD, attempts=[])
 
 
@@ -350,74 +352,83 @@ def test_research_needs_calls_of_its_own_to_be_queued() -> None:
     assert refused(Next(("writer",)), 0) is None
 
 
-def test_a_run_that_writes_first_researches_only_after_its_first_attempt() -> None:
+def test_a_run_that_writes_first_researches_only_after_its_writer_has_been_tried() -> None:
     # The M3b trial: research queued before the first draft spent all 12 calls in 4 of 7 runs.
-    attempts = [Attempt(1, Tally(verified=1, failed=1, passages=(ID1,)))]  # with something to fix
-
-    def refused(action: Next, attempts=(), board=BOARD) -> str | None:
-        return lead_action_refused(action, board=board, attempts=list(attempts), plain=True)
+    from verbatim.agents.contract import writer_first
 
     for research in (Next(("researcher",), briefs=("x",)), Next(("writer", "researcher"), briefs=("x",)),
                      Next(("skeptic",), claims=("y",))):
-        assert "the writer goes first" in refused(research)
-        assert refused(research, attempts) is None
-    assert refused(Next(("writer",))) is None
-    # With nothing on the board to write from, research is the only way to begin.
-    assert refused(Next(("researcher", "writer"), briefs=("x",)), board=set()) is None
-    # A run that does not write first (ask --plan, --tools, --deep) may research at once.
-    assert lead_action_refused(Next(("researcher",), briefs=("x",)), board=BOARD, attempts=[]) is None
+        assert "the writer goes first" in lead_action_refused(research, board=BOARD, attempts=[], writer_first=True)
+        assert lead_action_refused(research, board=BOARD, attempts=[]) is None
+    assert lead_action_refused(Next(("writer",)), board=BOARD, attempts=[], writer_first=True) is None
+    # The writer goes first in a plain ask until it has been tried, an answer that could not
+    # be read included (the review of option 1), while the board holds something to write from.
+    assert writer_first(plain=True, tried=False, board=True)
+    assert not writer_first(plain=True, tried=True, board=True)
+    assert not writer_first(plain=True, tried=False, board=False)  # research is the only way to begin
+    assert not writer_first(plain=False, tried=False, board=True)  # ask --plan, --tools, --deep
 
 
-def test_code_returns_the_clean_attempt_first_by_rank() -> None:
+def code_draft(number: int, tally: Tally, revises: int | None = None, findings: tuple[str, ...] = ()):
+    from verbatim.agents.state import Draft, WriterBrief
+    from verbatim.answers import Answer
+
+    return Draft(number=number, brief=WriterBrief("q", (ID1,)), payload={}, answer=Answer("q", "", [], []),
+                 tally=tally, revises=revises, findings=findings)
+
+
+def test_code_returns_a_draft_in_which_v1_finds_nothing_to_repair_first_by_rank() -> None:
     # The M3c and M4a pilots: after a clean attempt the local Lead abstained (7 of 37 plain
     # asks) or worked on (4 of 6 team runs), each time to show that same attempt or none.
     from verbatim.agents.contract import code_returns
 
     clean = Tally(verified=1, passages=(ID1,))
-    flagged = Tally(verified=1, failed=1, passages=(ID1,))
+    found = ("The answer uses [2], but there is no CITE [2] line.",)
     assert code_returns([]) is None
-    assert code_returns([Attempt(1, flagged)]) is None
-    assert code_returns([Attempt(1, Tally())]) is None  # cites nothing: a decline, not an answer
-    assert code_returns([Attempt(1, flagged), Attempt(2, clean, revises=1)]) == 2
-    # Of two clean ones neither dominates, the earliest (they tie on every count).
-    assert code_returns([Attempt(1, clean), Attempt(2, Tally(verified=1, passages=(ID2,)))]) == 1
-    # One another dominates may not be returned (I10), so it is not clean.
-    assert code_returns([Attempt(1, clean), Attempt(2, Tally(verified=2, passages=(ID1, ID2)))]) == 2
-    # A repair v1's refusals bar is not returned, though its counts are clean.
-    assert code_returns([Attempt(1, flagged), Attempt(2, Tally(verified=1, passages=(ID2,)), revises=1)]) is None
+    assert code_returns([code_draft(1, Tally(verified=1, failed=1, passages=(ID1,)), findings=found)]) is None
+    assert code_returns([code_draft(1, Tally())]) is None  # cites nothing: a decline, not an answer
+    # v1's own test: findings, not counts. An unbacked sentence (the second dev pilot) or a
+    # misquoted quotation in the prose (the review of option 1) still counts, but v1 has no
+    # finding for either, and returns the draft as it is.
+    assert code_returns([code_draft(1, Tally(verified=1, unbacked=1, passages=(ID1,)))]) == 1
+    assert code_returns([code_draft(1, Tally(verified=1, failed=1, passages=(ID1,)))]) == 1
+    # Of two neither dominates, the earliest (they tie on every count).
+    assert code_returns([code_draft(1, clean), code_draft(2, Tally(verified=1, passages=(ID2,)))]) == 1
+    # One another dominates may not be returned (I10).
+    assert code_returns([code_draft(1, clean), code_draft(2, Tally(verified=2, passages=(ID1, ID2)))]) == 2
 
 
-def test_once_research_has_run_a_team_run_writes_before_it_researches_again() -> None:
-    # The M4a pilot: one team run researched twice before writing, drafted at call 29 with
-    # no calls left to repair the draft, and abstained.
-    flagged = [Attempt(1, Tally(verified=1, failed=1, passages=(ID1,)))]
+def test_after_the_one_repair_code_returns_what_v1_keeps_where_i10_allows_it() -> None:
+    from verbatim.agents.contract import kept_after_repair
 
-    def refused(action: Next, attempts=(), researched=True, research_once=True, board=BOARD) -> str | None:
-        return lead_action_refused(action, board=board, attempts=list(attempts), research_once=research_once,
-                                   researched=researched)
-
-    for research in (Next(("researcher",), briefs=("x",)), Next(("writer", "researcher"), briefs=("x",)),
-                     Next(("skeptic",), claims=("y",))):
-        assert refused(research) == ("research has run: the writer goes next, from what it found. Queue the "
-                                     "writer, and research again after its attempt if the attempt falls short")
-        assert refused(research, researched=False) is None  # its first round
-        assert refused(research, flagged) is None  # once an attempt is written
-        assert refused(research, research_once=False) is None  # ask --plan, --tools, --deep
-    assert refused(Next(("writer",))) is None
-    # With nothing on the board to write from, research is still the only way on.
-    assert refused(Next(("researcher",), briefs=("x",)), board=set()) is None
+    draft = Tally(verified=1, failed=2, passages=(ID1,))
+    better = Tally(verified=1, failed=1, passages=(ID1,))
+    assert kept_after_repair([Attempt(1, draft), Attempt(2, better, revises=1)], 2) == 2
+    # v1 keeps the draft on a tie of its own counts; neither dominates here, so it stands.
+    more = Tally(verified=2, failed=4, passages=(ID1, ID2))
+    assert kept_after_repair([Attempt(1, draft), Attempt(2, more, revises=1)], 1) == 1
+    # Where the other is at least as good on every count and better on one, I10 returns it.
+    assert kept_after_repair([Attempt(1, draft), Attempt(2, better, revises=1)], 1) == 2
 
 
-def test_an_attempt_is_clean_when_it_may_be_returned_and_the_check_found_nothing_to_fix() -> None:
-    from verbatim.agents.contract import clean_attempts
+def test_a_team_run_researches_first_then_code_sends_it_to_the_writer() -> None:
+    # The second dev pilot and the review of option 1: one team run abstained straight after
+    # research, and one on its first turn, where v1's team researches and then writes.
+    from verbatim.agents.contract import researches_first, writes_next
 
-    assert clean_attempts([Attempt(1, Tally(verified=1, passages=(ID1,)))]) == (1,)
-    assert clean_attempts([Attempt(1, Tally())]) == ()  # cites nothing: a decline, not an answer
-    for problem in ({"failed": 1}, {"unbacked": 1}, {"uncited": 1}):
-        assert clean_attempts([Attempt(1, Tally(verified=1, passages=(ID1,), **problem))]) == ()
-    # One another dominates may not be returned, so it is not clean either.
-    assert clean_attempts([Attempt(1, Tally(verified=1, passages=(ID1,))),
-                           Attempt(2, Tally(verified=2, passages=(ID1, ID2)))]) == (2,)
+    abstain = Abstain("no passage compares the two")
+    assert lead_action_refused(abstain, board=BOARD, attempts=[], research_first=True) == (
+        "a team run researches, then writes, before it may abstain: queue a researcher with a BRIEF")
+    assert lead_action_refused(abstain, board=BOARD, attempts=[]) is None
+    assert researches_first(research_once=True, researched=False, research=True)
+    assert not researches_first(research_once=True, researched=True, research=True)
+    assert not researches_first(research_once=True, researched=False, research=False)  # none it can run
+    assert not researches_first(research_once=False, researched=False, research=True)  # not a team run
+    assert writes_next(research_once=True, researched=True, tried=False, board=True)
+    assert not writes_next(research_once=True, researched=True, tried=True, board=True)  # unreadable included
+    assert not writes_next(research_once=True, researched=False, tried=False, board=True)
+    assert not writes_next(research_once=True, researched=True, tried=False, board=False)  # nothing to write from
+    assert not writes_next(research_once=False, researched=True, tried=False, board=True)
 
 
 def test_each_researcher_and_skeptic_in_a_queue_needs_a_line_of_its_own() -> None:

@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable, Mapping, Sequence
 
 from verbatim import gaps, reflection
-from verbatim.agents.state import Abstain, Attempt, Final, Inspect, Next, Tally, Verification
+from verbatim.agents.state import Abstain, Attempt, Draft, Final, Inspect, Next, Tally, Verification
 from verbatim.answers import Answer
 from verbatim.critique import CITED, unbacked_sentences, uncited_sentences
 from verbatim.quotations import mask_quoted_brackets
@@ -99,18 +99,24 @@ def visible_status(check: str, decision: str | None = None) -> str:
     return VERIFIED if check == PASSED else UNVERIFIED
 
 
-def verification_refused(verification: Verification,
-                         checks: Mapping[int, Sequence[str]]) -> str | None:
+def verification_refused(verification: Verification, checks: Mapping[int, Sequence[str]], *,
+                         goes_back: bool = False) -> str | None:
     """Why the Verifier may not decide this, or None. `checks` holds, by marker,
     the check result of each CITE line under it: a decision must be legal for
-    every one. A citation sent for repair needs the draft sent back."""
+    every one. A citation sent for repair needs the draft sent back, unless the
+    draft `goes_back` for one repair whatever is decided (v1's move): then its
+    NEXT line changes nothing, and a failed citation can only be repaired or
+    dropped, since v1 would repair it."""
     for decided in verification.decisions:
         if decided.marker not in checks:
             return f"there is no citation [{decided.marker}] in this draft"
         for result in checks[decided.marker]:
+            if goes_back and result == FAILED and decided.decision not in (REPAIR, DROP):
+                return (f"[{decided.marker}]: this draft goes back for one repair, as v1's drafts do, so a "
+                        "citation whose check failed can only be repair or drop")
             if why := decision_refused(result, decided.decision):
                 return f"[{decided.marker}]: {why}"
-    if not verification.repair and any(d.decision == REPAIR for d in verification.decisions):
+    if not (goes_back or verification.repair) and any(d.decision == REPAIR for d in verification.decisions):
         return "a citation marked repair needs NEXT: writer, which sends the draft back"
     return None
 
@@ -207,13 +213,6 @@ def nothing_to_fix(tally: Tally) -> bool:
     return bool(tally.verified) and not (tally.failed or tally.unbacked or tally.uncited)
 
 
-def clean_attempts(attempts: Sequence[Attempt]) -> tuple[int, ...]:
-    """The attempts that may be returned and in which the check found nothing to fix."""
-    legal = set(legal_returns(attempts))
-    return tuple(attempt.number for attempt in attempts
-                 if attempt.number in legal and nothing_to_fix(attempt.tally))
-
-
 def first_by_rank(attempts: Sequence[Attempt]) -> int | None:
     """What code returns when a run ends incomplete: of the legal attempts, the one
     with the most verified citations, then the fewest failed checks, then the
@@ -221,10 +220,23 @@ def first_by_rank(attempts: Sequence[Attempt]) -> int | None:
     return _first(attempts, set(legal_returns(attempts)))
 
 
-def code_returns(attempts: Sequence[Attempt]) -> int | None:
+def code_returns(drafts: Sequence[Draft]) -> int | None:
     """What a run that takes v1's moves returns without asking the Lead, as v1
-    returns a draft its check passes: of the clean attempts, the first by rank."""
-    return _first(attempts, set(clean_attempts(attempts)))
+    returns a draft in which its check finds nothing to repair: of the attempts
+    with no v1 finding (Draft.findings) and a verified citation, which a decline
+    lacks, that may be returned, the first by rank. A failed check v1 has no
+    finding for, such as a misquoted quotation in the prose, still counts (I10)."""
+    attempts = [draft.attempt for draft in drafts]
+    legal = set(legal_returns(attempts))
+    return _first(attempts, {draft.number for draft in drafts
+                             if draft.number in legal and draft.tally.verified and not draft.findings})
+
+
+def kept_after_repair(attempts: Sequence[Attempt], kept: int) -> int | None:
+    """What such a run returns after its one repair: the attempt v1 keeps of the
+    draft, as written, and its repair (`kept`, attempts.v1_keeps) when it may be
+    returned, and otherwise the first by rank (I10)."""
+    return kept if kept in legal_returns(attempts) else first_by_rank(attempts)
 
 
 def _first(attempts: Sequence[Attempt], among: Collection[int]) -> int | None:
@@ -275,21 +287,41 @@ MAX_QUEUE = 4
 MAX_INSPECT = 4
 
 
+def writer_first(*, plain: bool, tried: bool, board: bool) -> bool:
+    """Whether research waits for the writer: in a plain ask (not --plan, --tools
+    or --deep), until the writer has been tried on the opening search, while the
+    board holds something to write from. A writer whose answer could not be read
+    has been tried."""
+    return plain and not tried and board
+
+
+def writes_next(*, research_once: bool, researched: bool, tried: bool, board: bool) -> bool:
+    """Whether code sends a team run (`research_once`) to the writer without asking
+    the Lead: once its research has run and before the writer has been tried,
+    while the board holds something to write from, as v1's team writes from what
+    research found."""
+    return research_once and researched and not tried and board
+
+
+def researches_first(*, research_once: bool, researched: bool, research: bool) -> bool:
+    """Whether a team run must research before it may abstain, as v1's team always
+    does: until research has run, while a research step is on offer (`research`)."""
+    return research_once and not researched and research
+
+
 def lead_action_refused(action: Next | Inspect | Final | Abstain, *, board: Collection[str],
                         attempts: Sequence[Attempt], steps: Sequence[str] = LEAD_STEPS,
                         attempts_left: int | None = None, research_calls: int | None = None,
-                        plain: bool = False, research_once: bool = False,
-                        researched: bool = False) -> str | None:
+                        writer_first: bool = False, research_first: bool = False) -> str | None:
     """Why the Lead may not take `action` now, or None if it may. `board` holds the
     ids of the passages found so far, `attempts` what has been written, `steps`
     the agents this run's Lead can send work to, `attempts_left` the writer
     attempts the budget still allows, and `research_calls` the model calls
-    research could spend (None: no limit). Abstaining is always legal.
-
-    Until an attempt is written, while the board holds something to write from,
-    research is refused in a plain ask (`plain`: not --plan, --tools or --deep),
-    which writes from the opening search first, and in a team run
-    (`research_once`) once a research step has run (`researched`)."""
+    research could spend (None: no limit). While the writer goes first
+    (`writer_first`, a plain ask) research is refused, and while research goes
+    first (`research_first`, a team run) abstaining is; the graph works both out
+    once (contract.writer_first, researches_first) for this and for the Lead's
+    view."""
     if isinstance(action, Next):
         writers = action.steps.count("writer")
         if attempts_left is not None and writers > attempts_left:
@@ -297,12 +329,9 @@ def lead_action_refused(action: Next | Inspect | Final | Abstain, *, board: Coll
                     if attempts_left == 0 else
                     f"only {attempts_left} writer attempt{'s' * (attempts_left != 1)} left")
         research = sum(step in RESEARCH_STEPS for step in action.steps)
-        if research and plain and not attempts and board:
+        if research and writer_first:
             return ("the writer goes first in this run, from the passages the opening search found: "
                     "queue the writer, and research after its attempt if the attempt falls short")
-        if research and research_once and researched and not attempts and board:
-            return ("research has run: the writer goes next, from what it found. Queue the writer, "
-                    "and research again after its attempt if the attempt falls short")
         if research and research_calls is not None and research_calls < RESEARCH_MIN:
             return ("no model calls are left for research: the rest are kept for a writer step and "
                     "your last decision. Write, or return an attempt with FINAL, or ABSTAIN")
@@ -310,15 +339,18 @@ def lead_action_refused(action: Next | Inspect | Final | Abstain, *, board: Coll
             return (f"{research_calls} model calls are left for research, and each research step "
                     f"needs {RESEARCH_MIN}: queue fewer research steps")
         return _queue_refused(action, board, attempts, steps)
-    if isinstance(action, Inspect):
-        if not 0 < len(action.ids) <= MAX_INSPECT:
-            return f"INSPECT reads 1 to at most {MAX_INSPECT} passages at a time"
+    if isinstance(action, Inspect):  # the graph reads MAX_INSPECT of them, those not read before first
+        if not action.ids:
+            return "INSPECT takes at least one passage id from the board"
         return _off_board(action.ids, board)
     if isinstance(action, Final):
         if not attempts:
             return "nothing has been written yet, so there is no attempt to return"
         return return_refused(action.attempt, attempts)
     if isinstance(action, Abstain):
+        if research_first:
+            return ("a team run researches, then writes, before it may abstain: queue a researcher "
+                    "with a BRIEF")
         return None
     raise TypeError(f"{type(action).__name__} is not a Lead action")
 

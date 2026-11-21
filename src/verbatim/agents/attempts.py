@@ -39,6 +39,7 @@ from verbatim.reflection import (
     NO_ANSWER_LINE,
     REPAIR_RULES,
     as_written,
+    better,
     closest_words,
     dangling,
     findings,
@@ -170,10 +171,11 @@ def repair_facts(draft: Draft, records: Sequence[CitationRecord],
 
 
 def verifier_view(draft: Draft, records: Sequence[CitationRecord], texts: Mapping[str, str],
-                  can_repair: bool = True) -> str:
+                  can_repair: bool = True, goes_back: bool = False) -> str:
     """What the Verifier reads, all rendered by code and all in the draft's own
     numbering, the one ACTION names: the draft as written, each citation's check,
-    and every other problem the check found. Paper text is marked as data (I7)."""
+    and every other problem the check found. Paper text is marked as data (I7).
+    A draft that `goes_back` for one repair whatever is decided says so."""
     cited_as = _cited_as(draft, records)
     shown = [f"QUESTION: {draft.brief.task}", "", f"DRAFT (attempt {draft.number}):",
              as_written(draft.payload), "", "WHAT THE CHECKER FOUND:"]
@@ -209,6 +211,11 @@ def verifier_view(draft: Draft, records: Sequence[CitationRecord], texts: Mappin
         shown += ["", "THE DRAFT CANNOT GO BACK: the run has no writer attempt, or not the model "
                       "calls, left for a repair. Decide keep, drop or keep_unverified, then write "
                       "NEXT: done."]
+    elif goes_back:
+        shown += ["", "THE DRAFT GOES BACK FOR ONE REPAIR, as v1 sends back every draft its check flags, "
+                      "and the better of it and its repair is returned: decide repair or drop for a "
+                      "citation whose check failed, never keep_unverified. No research follows, so write "
+                      "no RESEARCH line. Then write NEXT: writer."]
     return "\n".join(shown)
 
 
@@ -225,14 +232,16 @@ def _cited_as(draft: Draft, records: Sequence[CitationRecord]) -> dict[int, tupl
 
 
 def verify(ask: Callable[[str, str], str], draft: Draft, records: Sequence[CitationRecord],
-           texts: Mapping[str, str], *,
-           can_repair: bool | Callable[[], bool] = True) -> tuple[Verification | None, tuple[str, ...]]:
+           texts: Mapping[str, str], *, can_repair: bool | Callable[[], bool] = True,
+           goes_back: bool = False) -> tuple[Verification | None, tuple[str, ...]]:
     """The Verifier's decision on one attempt, sent back once if it cannot be read
     or is not legal; None after two, with every reply. A marker the text uses with
     no CITE line behind it is decided as a failed citation is: it is never shown
     as verified. When no repair could follow (`can_repair` false: no writer attempt
     or not the calls left), nothing goes back; a callable is asked again at each
-    reply, since a reply sent back spends a call of its own."""
+    reply, since a reply sent back spends a call of its own. While the repair
+    fits, a draft that `goes_back` for one repair whatever is decided (v1's move)
+    keeps no failed citation, and its NEXT line changes nothing."""
     fits = can_repair if callable(can_repair) else (lambda: can_repair)
     checks: dict[int, tuple[str, ...]] = {}
     for record in records:  # every CITE line under a marker: two can share one
@@ -248,14 +257,15 @@ def verify(ask: Callable[[str, str], str], draft: Draft, records: Sequence[Citat
             raise ProtocolError("nothing can be repaired: the run has no writer attempt, or not the "
                                 "model calls, left for a repair. Decide keep, drop or keep_unverified, "
                                 "and write NEXT: done")
-        if why := contract.verification_refused(verification, checks):
+        back = goes_back and fits()
+        if why := contract.verification_refused(verification, checks, goes_back=back):
             raise ProtocolError(why)
-        if verification.repair and not repair_facts(draft, decide(records, verification),
-                                                    verification.decisions):
+        if verification.repair and not back and not repair_facts(draft, decide(records, verification),
+                                                                 verification.decisions):
             raise ProtocolError("there is nothing left to repair: write NEXT: done")
         return verification
 
-    return ask_twice(ask, VERIFIER_SYSTEM, verifier_view(draft, records, texts, fits()), read)
+    return ask_twice(ask, VERIFIER_SYSTEM, verifier_view(draft, records, texts, fits(), goes_back), read)
 
 
 def as_decided(draft: Draft, records: Sequence[CitationRecord], matches: Sequence[ChunkMatch],
@@ -265,6 +275,22 @@ def as_decided(draft: Draft, records: Sequence[CitationRecord], matches: Sequenc
     Verifier removed loses nothing v1's refusal protects."""
     shown = assemble(draft, records, matches, papers)
     return replace(draft, tally=contract.tally(shown, passage_texts(matches)))
+
+
+def undecided(draft: Draft, matches: Sequence[ChunkMatch]) -> Draft:
+    """The draft as written and checked, before any Verifier decision: how v1
+    returns a draft it keeps."""
+    return replace(draft, tally=contract.tally(draft.answer, passage_texts(matches)))
+
+
+def v1_keeps(draft: Draft, repair: Draft | None, matches: Sequence[ChunkMatch]) -> Draft:
+    """Which of a draft, as written, and its one repair v1 keeps (reflection.better):
+    the repair only if it keeps every verified passage, adds no unbacked sentence
+    and has fewer problems. A tie, or a repair that could not be read (None),
+    keeps the draft."""
+    if repair is None:
+        return draft
+    return repair if better(draft.answer, repair.answer, passage_texts(matches)) is repair.answer else draft
 
 
 def assemble(draft: Draft, records: Sequence[CitationRecord], matches: Sequence[ChunkMatch],

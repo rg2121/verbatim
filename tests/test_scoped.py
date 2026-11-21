@@ -333,11 +333,9 @@ def test_a_hidden_list_names_held_papers_and_is_a_list(store) -> None:
 
 def test_inspect_takes_its_limit_from_the_contract(store, monkeypatch) -> None:
     from verbatim.agents import contract
-    from verbatim.agents.state import Inspect
 
     ids = [chunk.chunk_id for chunk in store.iter_chunks() if not chunk.arxiv_id.startswith("2608.9")]
     monkeypatch.setattr(contract, "MAX_INSPECT", 2)
-    assert contract.lead_action_refused(Inspect(tuple(ids[:3])), board=set(ids), attempts=[])
     with pytest.raises(ValueError, match="at most 2"):
         toolbox.inspect(ScopedCorpus(store), ids[:3])
 

@@ -12,7 +12,8 @@ the contract's to say, not the parser's.
 The parser reads what the local model was seen to write: a NEXT line that names
 another decision (NEXT: INSPECT: <ids>), ids or a BRIEF on the NEXT line, a
 CLAIM line written as SKEPTIC:, an optional argument given as None, arguments on
-the CALL line, a DONE followed by a list, an ACTIONS: header over its decisions.
+the CALL line, a DONE followed by a list, an ACTIONS: header over its decisions,
+a long INSPECT list cut off in its last id (the whole ids are read).
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from dataclasses import dataclass, replace
 import re
 from typing import Any, TypeVar
 
-from verbatim.agents.contract import LEAD_STEPS
+from verbatim.agents.contract import LEAD_STEPS, MAX_INSPECT
 from verbatim.agents.state import (
     Abstain,
     CitationDecision,
@@ -173,7 +174,7 @@ def parse_lead(reply: str) -> Next | Inspect | Final | Abstain:
     if key == "NEXT":
         return _queue(found, value)
     if key == "INSPECT":
-        ids = passage_ids(value)
+        ids = passage_ids(value, cut_off=True)
         if not ids:
             raise ProtocolError("INSPECT: takes passage ids from the board, e.g. INSPECT: <id>, <id>")
         return Inspect(ids=ids)
@@ -355,11 +356,17 @@ def _typed(name: str, value: str, schema: Mapping[str, Any]) -> Any:
     return value
 
 
-def passage_ids(value: str) -> tuple[str, ...]:
+def passage_ids(value: str, *, cut_off: bool = False) -> tuple[str, ...]:
     """The passage ids in a value, each once, in order. A run of hex digits too
-    short to be an id is one cut short: an error, never a passage dropped."""
+    short to be an id is one cut short: an error, never a passage dropped, except
+    (`cut_off`) the last of more than MAX_INSPECT, ending the value, as a reply cut
+    off in a long list ends; the error asks a short list to be copied again."""
+    runs = HEX_RUN.findall(value)
+    if (cut_off and len(runs) > MAX_INSPECT and not CHUNK_ID_PATTERN.fullmatch(runs[-1])
+            and value.rstrip().endswith(runs[-1])):
+        runs = runs[:-1]
     ids: list[str] = []
-    for run in HEX_RUN.findall(value):
+    for run in runs:
         if not CHUNK_ID_PATTERN.fullmatch(run):
             raise ProtocolError(f"passage id {run} is cut short; copy ids whole from the board")
         if run not in ids:

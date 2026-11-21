@@ -47,7 +47,8 @@ def recorded(corpus: Path) -> list[tuple[str, dict, dict]]:
 def test_team_researches_each_part_tests_one_and_answers_as_ask_shows_it(corpus: Path, monkeypatch,
                                                                           capsys) -> None:
     first = chunk_of(corpus, FIRST)
-    model = Model("Machine translation results", *RESEARCH, "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)))
+    # Once research has run, code sends the run to the writer, as v1's team writes (the review of option 1).
+    model = Model("Machine translation results", *RESEARCH, cite(f"{GOOD} [1].", (1, first, GOOD)))
     team(monkeypatch, corpus, model, QUESTION, "--tasks", "2", "--needs", "3")
     view = model.calls[1][2]
     assert ("ASKED OF YOU: Split the question into the parts that must be established before it can be "
@@ -55,14 +56,10 @@ def test_team_researches_each_part_tests_one_and_answers_as_ask_shows_it(corpus:
     assert "has found at least 3 passages for it" in view
     assert "LIMITS: 29 model calls left, 25 of them for research; 6 writer attempts left" in view  # ask --deep's
     assert "STEPS YOU CAN QUEUE: researcher, skeptic, writer, verifier\n" in view  # research first
-    after = model.calls[6][2]
-    assert ('RESEARCH (each step\'s brief, and the passages on the board it found):\n'
-            '- researcher, "the BLEU score": 1 passage; fewer than the 3 a part wants\n'
-            '- skeptic, "it translates well": 1 passage\n') in after
     printed = capsys.readouterr().out
     assert printed.startswith(f"{GOOD} [1].\n")
     assert "\n  0 of 1 citation rest on a passage only the skeptic found\n" in printed
-    assert "  the team: describer, lead, researcher (2 calls), skeptic (2 calls), lead, writer\n" in printed
+    assert "  the team: describer, lead, researcher (2 calls), skeptic (2 calls), writer\n" in printed
     [(command, inputs, outputs)] = recorded(corpus)
     assert command == "team" and inputs["tasks"] == 2 and outputs["status"] == "complete"
 
@@ -75,12 +72,14 @@ def test_max_steps_caps_the_leads_turns(corpus: Path, monkeypatch, capsys) -> No
 
 
 def test_a_question_that_starts_with_a_dash_is_a_question(corpus: Path, monkeypatch, capsys) -> None:
-    model = Model("Machine translation results", "ABSTAIN: not here")
+    # Nothing matches it, so no subject is described; a team run researches before it may abstain.
+    model = Model("NEXT: researcher\nBRIEF: deep", "CALL: search_chunks\nquery: deep", "DONE: nothing",
+                  "ABSTAIN: not here")
     monkeypatch.setattr("verbatim.cli.RoleCompletion", lambda llm=None, **options: model)
     monkeypatch.setattr("sys.argv", ["verbatim", "team", "--state", str(corpus), "--", "--deep?"])
     cli()
     assert capsys.readouterr().out.splitlines()[0] == "[declined: the corpus does not answer this] not here"
-    assert model.calls[1][2].startswith("QUESTION: --deep?\n")
+    assert model.calls[0][2].startswith("QUESTION: --deep?\n")
 
 
 def test_the_team_brief_names_the_queues_limit() -> None:

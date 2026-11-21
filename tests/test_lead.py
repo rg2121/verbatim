@@ -84,7 +84,8 @@ def test_the_lead_reads_its_limits_notes_and_steps() -> None:
 
 def test_inspected_passages_are_shown_whole_and_marked_as_data() -> None:
     shown = view(inspected=[{"chunk_id": A, "text": "The model reaches 28.4 BLEU on every task."}])
-    assert f'PASSAGES YOU INSPECTED:\n<passage id="{A}">The model reaches 28.4 BLEU on every task.</passage>' in shown
+    assert (f'those not read before come first):\n<passage id="{A}">The model reaches 28.4 BLEU on every '
+            'task.</passage>') in shown
 
 
 def test_the_lead_reads_each_attempt_as_it_would_be_shown_and_when_to_finish() -> None:
@@ -164,6 +165,12 @@ def test_steps_kept_for_after_the_first_attempt_are_named_as_such() -> None:
     shown = view(steps=("writer", "verifier"), later=("researcher", "skeptic"))
     assert "STEPS YOU CAN QUEUE: writer, verifier; researcher and skeptic after the first attempt\n" in shown
     assert "STEPS YOU CAN QUEUE: writer, researcher\n" in view()
+
+
+def test_a_team_run_that_has_not_researched_is_told_it_researches_before_it_may_abstain() -> None:
+    told = "A team run researches before it may ABSTAIN."
+    assert told in view(research_first=True)
+    assert told not in view()
 
 
 def test_the_lead_is_told_the_most_a_research_step_costs() -> None:

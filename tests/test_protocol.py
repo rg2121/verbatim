@@ -111,6 +111,14 @@ def test_an_id_cut_short_is_an_error_not_a_dropped_passage() -> None:
         parse_lead(f"INSPECT: {ID2}, fedcba98765")
 
 
+def test_an_inspect_naming_more_passages_than_it_reads_keeps_them_all() -> None:
+    # The second dev pilot: asked again on each failed first turn, the Lead asked to INSPECT
+    # 8 passages. The graph reads four, those not read before first (the review of option 1).
+    named = [f"{n:x}" * 16 for n in range(1, 9)]
+    assert parse_lead("INSPECT: " + ", ".join(named)) == Inspect(ids=tuple(named))
+    assert parse_lead("NEXT: INSPECT\nINSPECT: " + ", ".join(named)).ids == tuple(named)
+
+
 def test_a_passage_named_twice_is_read_once() -> None:
     assert parse_lead(f"INSPECT: {ID1}, {ID1}, {ID2}, {ID2}, {ID1}") == Inspect(ids=(ID1, ID2))
     assert parse_lead(f"NEXT: writer\nPASSAGES: {ID1}, {ID1}").passages == (ID1,)
@@ -269,3 +277,11 @@ def test_a_line_named_after_a_research_step_is_its_brief_or_claim() -> None:
     # Beside the usual lines, in the order written; an empty one is a heading.
     reply = "NEXT: skeptic, skeptic\nSKEPTIC: one\nCLAIM: two\nRESEARCHER:"
     assert parse_lead(reply) == Next(steps=("skeptic", "skeptic"), claims=("one", "two"))
+
+
+def test_an_inspect_whose_reply_was_cut_off_mid_id_reads_the_whole_ids() -> None:
+    # The review of option 1: one id cut off at the end of a long list failed the whole reply.
+    named = [f"{n:x}" * 16 for n in range(1, 6)]
+    assert parse_lead("INSPECT: " + ", ".join(named) + ", 0123abcd9") == Inspect(ids=tuple(named))
+    with pytest.raises(ProtocolError, match="cut short"):  # anywhere else it is still an error
+        parse_lead(f"INSPECT: 0123abcd9, {named[0]}")

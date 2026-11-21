@@ -264,8 +264,9 @@ def test_ask_prints_what_the_answer_rests_on_and_what_it_rejected(corpus: Path, 
     first, second = chunk_of(corpus, FIRST), chunk_of(corpus, SECOND)
     flagged = cite(f"{GOOD} [1]. Dropout was applied to every sub-layer [2].",
                    (1, first, GOOD), (2, second, "Dropout of 0.2 was applied"))
+    # v1's one repair writes the same draft again, and code returns the earlier of the two.
     model = Model("Machine translation results", f"NEXT: writer\nPASSAGES: {first}, {second}", flagged,
-                  "ACTION: [2] keep_unverified\nNEXT: done", "FINAL: 1")
+                  "NEXT: writer", flagged)
     monkeypatch.setattr(config, "SUBJECT_WARN_BELOW", 1.5)  # closeness is 1.0 here
     ask(monkeypatch, corpus, model, QUESTION)
     printed = capsys.readouterr().out

@@ -25,6 +25,7 @@ from verbatim.agents.contract import (
     FAILED,
     KEEP,
     KEEP_UNVERIFIED,
+    MAX_INSPECT,
     PASSED,
     REPAIR,
     nothing_to_fix,
@@ -91,7 +92,8 @@ def lead_view(question: str, *, subject: str | None, closeness: float | None,
               answers: Mapping[int, str] | None = None, hidden: int = 0,
               instructions: Sequence[str] = (), shape: str | None = None, last_call: bool = False,
               later: Sequence[str] = (),
-              research: Sequence[tuple[str, str, int]] = (), needs: int | None = None) -> str:
+              research: Sequence[tuple[str, str, int]] = (), needs: int | None = None,
+              research_first: bool = False) -> str:
     """What the Lead reads before each decision. `board` and `inspected` are
     passage rows (tools.passage_rows), the board's in the order found, each with
     how it was found; the writer's default passages are the first
@@ -103,7 +105,9 @@ def lead_view(question: str, *, subject: str | None, closeness: float | None,
     decision is the run's last model call. `later` are research steps offered once
     the first attempt is written (contract.lead_action_refused). `research`
     is each research step's brief with how many passages it found
-    (graphs.research_found), and `needs` the passages a part wants (team --needs)."""
+    (graphs.research_found), and `needs` the passages a part wants (team --needs).
+    `research_first` says a team run researches before the Lead may abstain
+    (contract.researches_first)."""
     shown = [f"QUESTION: {question}", *(f"ASKED OF YOU: {line}" for line in instructions),
              "", "FACTS (computed by code):"]
     if shape in SHAPES:
@@ -153,7 +157,8 @@ def lead_view(question: str, *, subject: str | None, closeness: float | None,
         if answers and draft.number in answers:
             shown.append("  " + as_data("answer", answers[draft.number]))
     if inspected:
-        shown += ["", "PASSAGES YOU INSPECTED:"]
+        shown += ["", f"PASSAGES YOU INSPECTED (at most {MAX_INSPECT} at a time; of the ids an INSPECT names, "
+                      "those not read before come first):"]
         shown += [as_data("passage", row["text"], id=row["chunk_id"]) for row in inspected]
     shown += ["", f"LIMITS: {limits}", "", "NOTES (written by other agents):" if notes else "NOTES: none"]
     shown += [as_data("note", note.text, **{"from": note.agent}) for note in notes]
@@ -163,6 +168,7 @@ def lead_view(question: str, *, subject: str | None, closeness: float | None,
               "in it, and it answers the question.",
               *(["THIS IS THE RUN'S LAST MODEL CALL: no step can run after it. Return an attempt with "
                  "FINAL, or ABSTAIN."] if last_call else []),
+              *(["A team run researches before it may ABSTAIN."] if research_first else []),
               "Start your reply with one decision line: NEXT:, INSPECT:, FINAL: or ABSTAIN:. Below a NEXT "
               "line, on lines of their own: a BRIEF: for each researcher and a CLAIM: for each skeptic, in "
               "the order they are queued, and PASSAGES: only to give the writer other passages than its "
