@@ -104,6 +104,32 @@ def answer(worker, model: Model, set_name: str = "dev", order: int = 1) -> dict:
 # -- the v2 worker ------------------------------------------------------------------------
 
 
+def test_the_record_keeps_each_lead_reply_refused_and_why(corpus: Path, worker) -> None:
+    # The third pilot: 5 runs ended at the Lead's first turn, both its replies refused and
+    # neither kept; 10 reruns of those questions were all accepted.
+    first = chunk_of(corpus, FIRST)
+    record = answer(worker, Named("Machine translation results", "The writer should go first.", "NEXT: writer",
+                                  cite(f"{GOOD} [1].", (1, first, GOOD))))
+    assert record["status"] == "complete" and record["decisions"] == ["NEXT: writer"]
+    [refused] = record["refused"]
+    assert (refused["decision"], refused["reply"]) == (0, "The writer should go first.")
+    assert "exactly one decision line" in refused["why"]  # the parser's reason
+
+
+def test_a_reply_the_contract_refuses_is_kept_with_the_contracts_reason(corpus: Path, worker) -> None:
+    first = chunk_of(corpus, FIRST)
+    record = answer(worker, Named("Machine translation results", "FINAL: 1", "NEXT: writer",
+                                  cite(f"{GOOD} [1].", (1, first, GOOD))))
+    assert record["refused"] == [{"decision": 0, "reply": "FINAL: 1",
+                                  "why": "nothing has been written yet, so there is no attempt to return"}]
+
+
+def test_a_run_whose_lead_replies_were_both_refused_keeps_both(corpus: Path, worker) -> None:
+    record = answer(worker, Named("Machine translation results", "Hello.", "FINAL: 1"))
+    assert record["status"] == "incomplete_protocol_failure" and record["decisions"] == ["unusable"]
+    assert [(r["decision"], r["reply"]) for r in record["refused"]] == [(0, "Hello."), (0, "FINAL: 1")]
+
+
 def test_the_worker_asks_exactly_as_verbatim_ask_does(corpus: Path, worker, monkeypatch) -> None:
     first = chunk_of(corpus, FIRST)
     replies = ("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1")
@@ -140,6 +166,7 @@ def test_the_record_holds_what_the_scorer_reads_and_what_v2_reports(corpus: Path
     assert record["evidence"][0].startswith("Answered from")
     assert record["team"] == ["describer", "lead", "writer"]
     assert record["decisions"] == ["NEXT: writer"]  # code returned the clean attempt
+    assert record["refused"] == []  # no Lead reply was refused
     assert record["attempts"] == [{"number": 1, "mode": "write", "revises": None, "passages": 2,
                                    "verified": 1, "failed": 0, "unbacked": 0, "uncited": 0}]
     assert (record["returned"], record["reason"]) == (

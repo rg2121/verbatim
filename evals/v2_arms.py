@@ -162,6 +162,7 @@ from dotenv import dotenv_values
 from verbatim import config
 from verbatim.agents import graphs
 from verbatim.agents.contract import FAILED
+from verbatim.agents.protocol import ProtocolError, parse_lead
 from verbatim.agents.runtime import checkpoints
 from verbatim.agents.scoped import ScopedCorpus
 from verbatim.agents.state import CitationRecord, Draft, Final, Inspect, Next, spent
@@ -253,26 +254,58 @@ def code_identity(root: Path = ROOT) -> dict[str, Any]:
 # -- the v2 worker -------------------------------------------------------------------------------
 
 
+REFUSED_KEPT = 2000  # characters kept of each refused Lead reply
+
+
 @dataclass(frozen=True)
 class Decided:
-    """One decision of the Lead's, and how many attempts were on the board when it made it."""
+    """One decision of the Lead's, how many attempts were on the board when it made
+    it, and each reply refused on the way to it, with why."""
 
     action: Any
     attempts: int
+    refused: tuple[tuple[str, str], ...] = ()
 
 
 class Recorded:
-    """The Lead's policy, keeping each decision it returns for the record; the run
-    decides exactly as it would without it."""
+    """The Lead's policy, keeping each decision it returns for the record, and each
+    reply refused on the way with its reason, which the run itself drops (the third
+    pilot's five first-turn protocol failures left no trace). The run decides
+    exactly as it would without it."""
 
     def __init__(self, policy: Any, decisions: list[Decided]) -> None:
         self.policy, self.decisions = policy, decisions
 
     def decide(self, view: str, facts: Any, refuse: Callable[[Any], str | None],
                ask: Callable[[str, str], str]) -> Any:
-        action = self.policy.decide(view, facts, refuse, ask)
-        self.decisions.append(Decided(action, len(facts.attempts)))
+        replies: list[str] = []
+        reasons: dict[int, str | None] = {}  # by reply: the contract's verdict on what the parser read
+
+        def asking(system: str, user: str) -> str:
+            replies.append(ask(system, user))
+            return replies[-1]
+
+        def refusing(action: Any) -> str | None:
+            reasons[len(replies) - 1] = why = refuse(action)
+            return why
+
+        action = self.policy.decide(view, facts, refusing, asking)
+        refused = []
+        for at, reply in enumerate(replies):
+            why = reasons[at] if at in reasons else unreadable(reply)
+            if why is not None:
+                refused.append((reply[:REFUSED_KEPT], why))
+        self.decisions.append(Decided(action, len(facts.attempts), tuple(refused)))
         return action
+
+
+def unreadable(reply: str) -> str | None:
+    """Why the parser refused a Lead reply the contract never saw: what the Lead was told."""
+    try:
+        parse_lead(reply)
+    except ProtocolError as error:
+        return str(error)
+    return None
 
 
 def described(action: Any) -> str:
@@ -391,6 +424,8 @@ class Worker:
                                                  "unbacked": shown.unbacked, "uncited": shown.uncited},
             "team": [step.name for step in outcome.ledger if step.kind == "model"],
             "decisions": [described(decided.action) for decided in decisions],
+            "refused": [{"decision": at, "reply": reply, "why": why}
+                        for at, decided in enumerate(decisions) for reply, why in decided.refused],
             "attempts": attempts(state.get("drafts", [])),
             "inspect": inspect_use(decisions),
             "verifier_decisions": verifier_decisions(state.get("citations", [])),
