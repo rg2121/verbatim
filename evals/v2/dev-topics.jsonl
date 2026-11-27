@@ -1,0 +1,7 @@
+# v2 dev report topics (plan revision 6, M5): written on 2026-11-27, before any M5
+# code existed, from web searches of current research in cs and physics; the corpus
+# was not searched. None is among the 20 evaluation topics. Kept out of the frozen
+# manifest, whose hash evals/v2_arms.py pins: the M5 report pilot reads them through
+# a scratch manifest. Used only for iterating, as the rest of dev is.
+{"topic": "Memory for large language model agents: storing, retrieving and forgetting past interactions"}
+{"topic": "Strange metals: linear-in-temperature resistivity and Planckian dissipation"}
