@@ -9,8 +9,9 @@
   plain ask and a team run code takes v1's moves (Deps.v1_moves): it returns a
   draft in which v1's check finds nothing to repair without asking, sends a
   flagged fresh draft back once, and after that repair returns what v1 keeps of
-  the draft, as written, and its repair. Once a team run's research has run, code
-  sends it to the writer (Deps.research_once).
+  the draft, as written, and its repair. Code sends a plain ask to the writer
+  before the Lead is asked (Deps.plain), and a team run once its research has run
+  (Deps.research_once).
 - researcher, skeptic (agents): search for what the Lead's BRIEF or CLAIM asks,
   adding what they find to the board.
 - writer (agent): drafts with v1's prompt, or repairs. By default it is given the
@@ -79,7 +80,6 @@ from verbatim.agents.contract import (
     researches_first,
     skeptic_claims,
     tally,
-    writer_first,
     writes_next,
 )
 from verbatim.agents.lead import AgentPolicy, LeadFacts, LeadPolicy, lead_view
@@ -161,8 +161,9 @@ class Deps:
     sink: list[Step] | None = None
     max_turns: int = MAX_LEAD_TURNS  # the Lead's turns: a step cap (team --max-steps)
     needs: int | None = None  # passages a part wants, for each research brief (team --needs)
-    # A plain ask (not --plan, --tools or --deep), after the M3b trial and its re-trials:
-    # it writes from the opening search before it researches (contract.lead_action_refused).
+    # A plain ask (not --plan, --tools or --deep), after the M3b trial and the fourth dev
+    # pilot: code sends it to the writer before the Lead is asked, as v1's ask writes from
+    # its opening search (contract.writes_next).
     plain: bool = False
     # v1's fixed moves, in a plain ask and a team run, after the M3c and M4a pilots and
     # the second dev pilot: code returns a draft in which v1's check finds nothing to
@@ -440,8 +441,9 @@ def lead(state: AskState, runtime: Runtime[Deps]) -> Command:
     board, notes = state.get("board", []), state.get("notes", [])
     researched = any(note.agent in RESEARCH_STEPS for note in notes)
     tried = bool(drafts) or any(note.agent == "writer" for note in notes)  # an unreadable answer was tried
-    if writes_next(research_once=deps.research_once, researched=researched, tried=tried, board=bool(board)):
-        return Command(goto="writer", update={"queue": ["writer"], "passages": []})  # as v1's team writes
+    if writes_next(plain=deps.plain, research_once=deps.research_once, researched=researched, tried=tried,
+                   board=bool(board)):
+        return Command(goto="writer", update={"queue": ["writer"], "passages": []})  # as v1 writes
     ledger = state.get("ledger", [])
     turns = sum(step.kind == DECISION for step in ledger)
     if turns >= deps.max_turns:
@@ -451,13 +453,9 @@ def lead(state: AskState, runtime: Runtime[Deps]) -> Command:
     citations = state.get("citations", [])
     listed = board_shown(board, default, {record.chunk_id for record in citations})
     research = _research_calls(deps, ledger, after=1) if set(deps.steps) & set(RESEARCH_STEPS) else None
-    # Research the budget cannot run is not on offer, nor, in a plain ask, before the
-    # writer has been tried; the contract says why, if asked for. The same two facts
-    # go to the view and to the contract.
+    # Research the budget cannot run is not on offer; the contract says why, if asked for.
     affordable = research is None or research >= RESEARCH_MIN
-    first = writer_first(plain=deps.plain, tried=tried, board=bool(board))
-    offered = tuple(step for step in deps.steps if step not in RESEARCH_STEPS or (affordable and not first))
-    later = tuple(step for step in deps.steps if step in RESEARCH_STEPS and affordable and first)
+    offered = tuple(step for step in deps.steps if step not in RESEARCH_STEPS or affordable)
     research_first = researches_first(research_once=deps.research_once, researched=researched,
                                       research=affordable and bool(set(deps.steps) & set(RESEARCH_STEPS)))
     meter = _meter(deps, deps.model.for_role("lead"), ledger, "lead")
@@ -469,7 +467,7 @@ def lead(state: AskState, runtime: Runtime[Deps]) -> Command:
         writer_default=len(default), hidden=len(board) - len(listed),
         answers={draft.number: _shown(deps.scope, draft, citations).text for draft in drafts},
         instructions=deps.instructions, shape=question_shape(state["question"]),
-        last_call=_calls_left(deps, ledger) == 1 and bool(drafts), later=later,
+        last_call=_calls_left(deps, ledger) == 1 and bool(drafts),
         research=research_found(notes, board), needs=deps.needs, research_first=research_first)
     ids = {evidence.chunk_id for evidence in board}
     facts = LeadFacts(question=state["question"], board=tuple(board_order(board)), writer_default=default,
@@ -477,8 +475,7 @@ def lead(state: AskState, runtime: Runtime[Deps]) -> Command:
     try:
         action = deps.policy.decide(view, facts, lambda action: lead_action_refused(
             action, board=ids, attempts=attempts, steps=deps.steps, attempts_left=left,
-            research_calls=_research_calls(deps, [*ledger, *meter.steps]), writer_first=first,
-            research_first=research_first),
+            research_calls=_research_calls(deps, [*ledger, *meter.steps]), research_first=research_first),
             meter.complete_text)
     except OutOfBudget as stop:
         return _finish(BUDGET_EXHAUSTED, {"ledger": meter.steps}, _out_of(deps, [*ledger, *meter.steps], stop))

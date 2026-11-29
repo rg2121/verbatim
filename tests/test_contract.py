@@ -352,21 +352,19 @@ def test_research_needs_calls_of_its_own_to_be_queued() -> None:
     assert refused(Next(("writer",)), 0) is None
 
 
-def test_a_run_that_writes_first_researches_only_after_its_writer_has_been_tried() -> None:
-    # The M3b trial: research queued before the first draft spent all 12 calls in 4 of 7 runs.
-    from verbatim.agents.contract import writer_first
+def test_code_sends_a_plain_ask_to_the_writer_until_the_writer_has_been_tried() -> None:
+    # The M3b trial refused research before the first draft; the fourth dev pilot found the
+    # Lead's first turn was NEXT: writer in 171 of 181 plain asks (pilots 2-4), and both its
+    # replies unusable in 9: code takes that turn, as v1 writes from its opening search.
+    from verbatim.agents.contract import writes_next
 
-    for research in (Next(("researcher",), briefs=("x",)), Next(("writer", "researcher"), briefs=("x",)),
-                     Next(("skeptic",), claims=("y",))):
-        assert "the writer goes first" in lead_action_refused(research, board=BOARD, attempts=[], writer_first=True)
-        assert lead_action_refused(research, board=BOARD, attempts=[]) is None
-    assert lead_action_refused(Next(("writer",)), board=BOARD, attempts=[], writer_first=True) is None
-    # The writer goes first in a plain ask until it has been tried, an answer that could not
-    # be read included (the review of option 1), while the board holds something to write from.
-    assert writer_first(plain=True, tried=False, board=True)
-    assert not writer_first(plain=True, tried=True, board=True)
-    assert not writer_first(plain=True, tried=False, board=False)  # research is the only way to begin
-    assert not writer_first(plain=False, tried=False, board=True)  # ask --plan, --tools, --deep
+    assert writes_next(plain=True, research_once=False, researched=False, tried=False, board=True)
+    assert not writes_next(plain=True, research_once=False, researched=False, tried=True, board=True)
+    assert not writes_next(plain=True, research_once=False, researched=False, tried=False, board=False)
+    assert not writes_next(plain=False, research_once=False, researched=True, tried=False, board=True)  # --deep
+    # Research is no longer refused before the first draft: the Lead is not asked then.
+    research = Next(("writer", "researcher"), briefs=("x",))
+    assert lead_action_refused(research, board=BOARD, attempts=[]) is None
 
 
 def code_draft(number: int, tally: Tally, revises: int | None = None, findings: tuple[str, ...] = ()):
@@ -424,11 +422,11 @@ def test_a_team_run_researches_first_then_code_sends_it_to_the_writer() -> None:
     assert not researches_first(research_once=True, researched=True, research=True)
     assert not researches_first(research_once=True, researched=False, research=False)  # none it can run
     assert not researches_first(research_once=False, researched=False, research=True)  # not a team run
-    assert writes_next(research_once=True, researched=True, tried=False, board=True)
-    assert not writes_next(research_once=True, researched=True, tried=True, board=True)  # unreadable included
-    assert not writes_next(research_once=True, researched=False, tried=False, board=True)
-    assert not writes_next(research_once=True, researched=True, tried=False, board=False)  # nothing to write from
-    assert not writes_next(research_once=False, researched=True, tried=False, board=True)
+    assert writes_next(plain=False, research_once=True, researched=True, tried=False, board=True)
+    assert not writes_next(plain=False, research_once=True, researched=True, tried=True, board=True)  # unreadable too
+    assert not writes_next(plain=False, research_once=True, researched=False, tried=False, board=True)
+    assert not writes_next(plain=False, research_once=True, researched=True, tried=False, board=False)  # no board
+    assert not writes_next(plain=False, research_once=False, researched=True, tried=False, board=True)
 
 
 def test_each_researcher_and_skeptic_in_a_queue_needs_a_line_of_its_own() -> None:

@@ -65,25 +65,29 @@ def runs(corpus: Path) -> list[dict]:
 
 def test_ask_answers_through_the_team(corpus: Path, monkeypatch, capsys) -> None:
     first = chunk_of(corpus, FIRST)
-    model = Model("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)))
+    model = Model("Machine translation results", cite(f"{GOOD} [1].", (1, first, GOOD)))
     ask(monkeypatch, corpus, model, QUESTION)
     printed = capsys.readouterr().out
     assert printed.startswith(f"{GOOD} [1].\n")  # complete: no mark
     assert "\nReferences\n" in printed and "2608.11111" in printed
-    assert "  the team: describer, lead, writer\n" in printed  # code returns the clean attempt (the M3c pilot)
-    assert "  3 model calls, 30 tokens in, 15 out" in printed
+    # Code sends a plain ask to the writer (the fourth dev pilot) and returns the clean attempt (M3c).
+    assert "  the team: describer, writer\n" in printed
+    assert "  2 model calls, 20 tokens in, 10 out" in printed
     with checkpoints(config.CHECKPOINTS_PATH) as saver:
         assert graphs.latest_thread(saver) is None  # a finished run keeps no checkpoint
     [recorded] = runs(corpus)
     assert recorded["ok"] == 1
-    assert recorded["outputs"] == {"status": "complete", "attempts": 1, "calls": 3, "passages": 2,
+    assert recorded["outputs"] == {"status": "complete", "attempts": 1, "calls": 2, "passages": 2,
                                    "papers": 2, "citations": 1, "rejected": 0, "declined": False}
 
 
+DECLINED = {"answer": "The passages do not say.", "citations": []}  # a first draft that sends a plain ask to the Lead
+
+
 @pytest.mark.parametrize(("replies", "first_line"), [
-    (("Machine translation results", "ABSTAIN: the passages discuss another subject"),
+    (("Machine translation results", DECLINED, "ABSTAIN: the passages discuss another subject"),
      "[declined: the corpus does not answer this] the passages discuss another subject"),
-    (("Machine translation results", "I am thinking.", "Still thinking."),
+    (("Machine translation results", DECLINED, "I am thinking.", "Still thinking."),
      "[incomplete (protocol)] the Lead's replies could not be used, twice"),
 ])
 def test_a_result_that_is_not_complete_is_marked(corpus: Path, monkeypatch, capsys, replies, first_line) -> None:
@@ -94,12 +98,12 @@ def test_a_result_that_is_not_complete_is_marked(corpus: Path, monkeypatch, caps
 def test_a_failed_run_is_marked_fails_the_command_and_can_be_resumed(corpus: Path, monkeypatch, capsys) -> None:
     # Review of M3a: it exited 0 and was recorded as a success; v1's failure was neither.
     first = chunk_of(corpus, FIRST)
-    failing = Model("Machine translation results", "NEXT: writer", RuntimeError("the model server went away"))
+    failing = Model("Machine translation results", RuntimeError("the model server went away"))
     with pytest.raises(RuntimeError, match="the model server went away"):
         ask(monkeypatch, corpus, failing, QUESTION)
     captured = capsys.readouterr()
     assert captured.out.splitlines()[0] == "[failed] RuntimeError: the model server went away"
-    assert "  the team: describer, lead, writer" in captured.out
+    assert "  the team: describer, writer" in captured.out
     assert "go on with `verbatim ask --resume" in captured.err
     [recorded] = runs(corpus)
     assert recorded["ok"] == 0 and recorded["outputs"]["status"] == "error"
@@ -249,7 +253,7 @@ def test_quoted_phrases_the_check_changed_are_shown(corpus: Path, monkeypatch, c
 def test_a_run_is_resumed_only_on_the_corpus_it_read(corpus: Path, tmp_path: Path, monkeypatch, capsys) -> None:
     import shutil
 
-    stopping = Model("Machine translation results", "NEXT: writer", KeyboardInterrupt())
+    stopping = Model("Machine translation results", KeyboardInterrupt())
     with pytest.raises(SystemExit):
         ask(monkeypatch, corpus, stopping, QUESTION)
     other = tmp_path / "other" / "corpus.db"
@@ -265,8 +269,7 @@ def test_ask_prints_what_the_answer_rests_on_and_what_it_rejected(corpus: Path, 
     flagged = cite(f"{GOOD} [1]. Dropout was applied to every sub-layer [2].",
                    (1, first, GOOD), (2, second, "Dropout of 0.2 was applied"))
     # v1's one repair writes the same draft again, and code returns the earlier of the two.
-    model = Model("Machine translation results", f"NEXT: writer\nPASSAGES: {first}, {second}", flagged,
-                  "NEXT: writer", flagged)
+    model = Model("Machine translation results", flagged, "NEXT: writer", flagged)
     monkeypatch.setattr(config, "SUBJECT_WARN_BELOW", 1.5)  # closeness is 1.0 here
     ask(monkeypatch, corpus, model, QUESTION)
     printed = capsys.readouterr().out
@@ -279,8 +282,8 @@ def test_ask_prints_what_the_answer_rests_on_and_what_it_rejected(corpus: Path, 
 def test_what_an_answer_rests_on_is_the_returned_attempts_passages(corpus: Path, monkeypatch, capsys) -> None:
     second = chunk_of(corpus, SECOND)
     sentence = "Dropout of 0.1 was applied to the output of each sub-layer of the model"
-    model = Model("Machine translation results", f"NEXT: writer\nPASSAGES: {second}",
-                  cite(f"{sentence} [1].", (1, second, sentence)), "FINAL: 1")
+    model = Model("Machine translation results", DECLINED, f"NEXT: writer\nPASSAGES: {second}",
+                  cite(f"{sentence} [1].", (1, second, sentence)))
     ask(monkeypatch, corpus, model, QUESTION)
     assert "  Answered from 1 passages in 1 paper." in capsys.readouterr().out
     [recorded] = runs(corpus)
@@ -288,7 +291,7 @@ def test_what_an_answer_rests_on_is_the_returned_attempts_passages(corpus: Path,
 
 
 def test_with_no_answer_it_says_what_was_searched_not_answered(corpus: Path, monkeypatch, capsys) -> None:
-    ask(monkeypatch, corpus, Model("Machine translation results", "ABSTAIN: off topic"), QUESTION)
+    ask(monkeypatch, corpus, Model("Machine translation results", DECLINED, "ABSTAIN: off topic"), QUESTION)
     printed = capsys.readouterr().out
     assert "  Searched 2 passages in 2 papers." in printed and "Answered from" not in printed
     [recorded] = runs(corpus)
@@ -300,7 +303,7 @@ def test_the_embedding_model_flag_reaches_the_run(corpus: Path, monkeypatch) -> 
     named: list = []
     monkeypatch.setattr("verbatim.cli.FastEmbedEmbedder",
                         lambda model_name=None, **options: named.append(model_name) or Embedder())
-    ask(monkeypatch, corpus, Model("Machine translation results", "ABSTAIN: off topic"), QUESTION,
+    ask(monkeypatch, corpus, Model("Machine translation results", DECLINED, "ABSTAIN: off topic"), QUESTION,
         "--model", "another/embedder")
     assert named == ["another/embedder"]
 
@@ -331,8 +334,7 @@ def test_the_image_keeps_every_data_path_on_its_volume() -> None:
 def stop(monkeypatch, corpus: Path, capsys) -> str:
     """Ask, stopping at the writer as Ctrl-C would; returns the run's id."""
     with pytest.raises(SystemExit):
-        ask(monkeypatch, corpus, Model("Machine translation results", "NEXT: writer", KeyboardInterrupt()),
-            QUESTION)
+        ask(monkeypatch, corpus, Model("Machine translation results", KeyboardInterrupt()), QUESTION)
     return capsys.readouterr().err.split("--resume ")[1].split("`")[0]
 
 
@@ -342,7 +344,7 @@ def test_stopped_runs_are_listed_newest_first_and_discarded(corpus: Path, monkey
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "2 stopped runs, the latest first; go on with one with `verbatim ask --resume RUN`"
     assert [line.split()[0] for line in lines[1:]] == [newer, older]
-    assert lines[1].endswith(f"  2 model calls  {QUESTION}")
+    assert lines[1].endswith(f"  1 model call  {QUESTION}")
     ask(monkeypatch, corpus, Model(), "--discard", older, newer)
     assert capsys.readouterr().out.splitlines() == [f"discarded {older}", f"discarded {newer}"]
     ask(monkeypatch, corpus, Model(), "--stopped")
@@ -418,7 +420,7 @@ def test_two_resumes_at_once_leave_no_failed_run_on_record(corpus: Path, monkeyp
 def test_a_resumed_run_says_which_run_and_question_it_goes_on_with(corpus: Path, monkeypatch, capsys) -> None:
     first = chunk_of(corpus, FIRST)
     thread = stop(monkeypatch, corpus, capsys)
-    ask(monkeypatch, corpus, Model(cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1"), "--resume")
+    ask(monkeypatch, corpus, Model(cite(f"{GOOD} [1].", (1, first, GOOD))), "--resume")
     assert f"going on with run {thread}: {QUESTION}" in capsys.readouterr().err
 
 
@@ -453,7 +455,7 @@ def test_one_stopped_run_is_listed_in_the_singular_and_in_local_time(corpus: Pat
                                                                       kathmandu) -> None:
     from zoneinfo import ZoneInfo
 
-    with pytest.raises(SystemExit):  # stopped at the Lead's first call: one model call made
+    with pytest.raises(SystemExit):  # stopped at the writer's call: one model call made
         ask(monkeypatch, corpus, Model("Machine translation results", KeyboardInterrupt()), QUESTION)
     thread = capsys.readouterr().err.split("--resume ")[1].split("`")[0]
     ask(monkeypatch, corpus, Model(), "--stopped")

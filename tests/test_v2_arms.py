@@ -30,11 +30,12 @@ import score_arms  # noqa: E402
 import v2_arms  # noqa: E402
 
 from test_ask_graph import FIRST, GOOD, QUESTION, SECOND, Embedder, Model, cite  # noqa: E402
-from test_cli_ask import ask, chunk_of, corpus  # noqa: E402, F401
+from test_cli_ask import DECLINED, ask, chunk_of, corpus  # noqa: E402, F401
 from verbatim import config  # noqa: E402
 from verbatim.agents import graphs  # noqa: E402
 from verbatim.agents.runtime import checkpoints, threads  # noqa: E402
 from verbatim.contracts import Budget  # noqa: E402
+from verbatim.answers import FormatError  # noqa: E402
 from verbatim.corpus import CorpusStore  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -106,33 +107,30 @@ def answer(worker, model: Model, set_name: str = "dev", order: int = 1) -> dict:
 
 def test_the_record_keeps_each_lead_reply_refused_and_why(corpus: Path, worker) -> None:
     # The third pilot: 5 runs ended at the Lead's first turn, both its replies refused and
-    # neither kept; 10 reruns of those questions were all accepted.
-    first = chunk_of(corpus, FIRST)
-    record = answer(worker, Named("Machine translation results", "The writer should go first.", "NEXT: writer",
-                                  cite(f"{GOOD} [1].", (1, first, GOOD))))
-    assert record["status"] == "complete" and record["decisions"] == ["NEXT: writer"]
+    # neither kept; 10 reruns of those questions were all accepted. (Code now takes a plain
+    # ask's first turn, so here the Lead is asked after a draft that declines.)
+    record = answer(worker, Named("Machine translation results", DECLINED, "The writer should go first.",
+                                  "FINAL: 1"))
+    assert record["status"] == "complete" and record["decisions"] == ["FINAL: 1"]
     [refused] = record["refused"]
     assert (refused["decision"], refused["reply"]) == (0, "The writer should go first.")
     assert "exactly one decision line" in refused["why"]  # the parser's reason
 
 
 def test_a_reply_the_contract_refuses_is_kept_with_the_contracts_reason(corpus: Path, worker) -> None:
-    first = chunk_of(corpus, FIRST)
-    record = answer(worker, Named("Machine translation results", "FINAL: 1", "NEXT: writer",
-                                  cite(f"{GOOD} [1].", (1, first, GOOD))))
-    assert record["refused"] == [{"decision": 0, "reply": "FINAL: 1",
-                                  "why": "nothing has been written yet, so there is no attempt to return"}]
+    record = answer(worker, Named("Machine translation results", DECLINED, "FINAL: 2", "FINAL: 1"))
+    assert record["refused"] == [{"decision": 0, "reply": "FINAL: 2", "why": "there is no attempt 2"}]
 
 
 def test_a_run_whose_lead_replies_were_both_refused_keeps_both(corpus: Path, worker) -> None:
-    record = answer(worker, Named("Machine translation results", "Hello.", "FINAL: 1"))
+    record = answer(worker, Named("Machine translation results", DECLINED, "Hello.", "FINAL: 2"))
     assert record["status"] == "incomplete_protocol_failure" and record["decisions"] == ["unusable"]
-    assert [(r["decision"], r["reply"]) for r in record["refused"]] == [(0, "Hello."), (0, "FINAL: 1")]
+    assert [(r["decision"], r["reply"]) for r in record["refused"]] == [(0, "Hello."), (0, "FINAL: 2")]
 
 
 def test_the_worker_asks_exactly_as_verbatim_ask_does(corpus: Path, worker, monkeypatch) -> None:
     first = chunk_of(corpus, FIRST)
-    replies = ("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1")
+    replies = ("Machine translation results", cite(f"{GOOD} [1].", (1, first, GOOD)))
     by_cli, by_worker = Model(*replies), Named(*replies)
     asked: list = []
     real = graphs.run
@@ -151,12 +149,11 @@ def test_the_worker_asks_exactly_as_verbatim_ask_does(corpus: Path, worker, monk
 
 def test_the_record_holds_what_the_scorer_reads_and_what_v2_reports(corpus: Path, worker, tmp_path: Path) -> None:
     first, second = chunk_of(corpus, FIRST), chunk_of(corpus, SECOND)
-    record = answer(worker, Named("Machine translation results", "NEXT: writer",
-                                  cite(f"{GOOD} [1].", (1, first, GOOD))))
+    record = answer(worker, Named("Machine translation results", cite(f"{GOOD} [1].", (1, first, GOOD))))
     assert {key: record[key] for key in ("set", "arm", "order", "status", "error_kind", "error", "model",
                                          "digest", "calls", "tokens_in", "tokens_out")} == {
         "set": "dev", "arm": "v2", "order": 1, "status": "complete", "error_kind": None, "error": None,
-        "model": "scripted", "digest": "digest-1", "calls": 3, "tokens_in": 30, "tokens_out": 15}
+        "model": "scripted", "digest": "digest-1", "calls": 2, "tokens_in": 20, "tokens_out": 10}
     # The latency gate reads seconds: the whole run, the search's time too, not only the model's.
     assert record["seconds"] > record["model_seconds"] >= 0.0
     assert json.loads(json.dumps(record)) == record  # it goes to the driver as one line of JSON
@@ -164,8 +161,8 @@ def test_the_record_holds_what_the_scorer_reads_and_what_v2_reports(corpus: Path
     assert sorted(record["passages"]) == sorted([first, second])  # the opening search, in rank order
     assert record["subject"] == "Machine translation results" and isinstance(record["closeness"], float)
     assert record["evidence"][0].startswith("Answered from")
-    assert record["team"] == ["describer", "lead", "writer"]
-    assert record["decisions"] == ["NEXT: writer"]  # code returned the clean attempt
+    assert record["team"] == ["describer", "writer"]
+    assert record["decisions"] == []  # code sent it to the writer, and returned the clean attempt
     assert record["refused"] == []  # no Lead reply was refused
     assert record["attempts"] == [{"number": 1, "mode": "write", "revises": None, "passages": 2,
                                    "verified": 1, "failed": 0, "unbacked": 0, "uncited": 0}]
@@ -183,32 +180,35 @@ def test_the_record_holds_what_the_scorer_reads_and_what_v2_reports(corpus: Path
 
 
 def test_each_attempt_at_a_case_is_a_run_of_its_own(corpus: Path, worker) -> None:
-    replies = ("Machine translation results", "ABSTAIN: not here")
-    first, again = answer(worker, Named(*replies)), answer(worker, Named(*replies))
+    model = Named(*("Machine translation results", DECLINED, "ABSTAIN: not here") * 2)  # the worker keeps one client
+    first, again = answer(worker, model), answer(worker, model)
     assert first["thread"] != again["thread"] and first["case"] == again["case"]
+    assert first["status"] == again["status"] == "abstained"
 
 
 @pytest.mark.parametrize(("replies", "budget", "decisions", "inspect"), [
-    # An INSPECT with an attempt on the board, followed by returning it. (Code returns a
-    # clean attempt in a plain ask, so the attempt here declines.)
-    (("NEXT: writer", "DECLINE", "INSPECT: {first}", "FINAL: 1"), None,
-     ["NEXT: writer", "INSPECT: 1", "FINAL: 1"], {"all": 1, "used": 1, "not_accept_after": 0}),
+    # An INSPECT with an attempt on the board, followed by returning it. (Code writes a plain
+    # ask's first draft and returns a clean one, so the attempt here declines.)
+    (("DECLINE", "INSPECT: {first}", "FINAL: 1"), None,
+     ["INSPECT: 1", "FINAL: 1"], {"all": 1, "used": 1, "not_accept_after": 0}),
     # Followed by another attempt: looking changed course.
-    (("NEXT: writer", "DECLINE", "INSPECT: {first}", "NEXT: writer", "DRAFT"), None,
-     ["NEXT: writer", "INSPECT: 1", "NEXT: writer"], {"all": 1, "used": 1, "not_accept_after": 1}),
-    # Before the first attempt nothing can be returned, so it cannot show either way.
-    (("INSPECT: {first}", "NEXT: writer\nPASSAGES: {first}", "DRAFT"), None,
+    (("DECLINE", "INSPECT: {first}", "NEXT: writer", "DRAFT"), None,
+     ["INSPECT: 1", "NEXT: writer"], {"all": 1, "used": 1, "not_accept_after": 1}),
+    # Before the first attempt (the writer's answer could not be read) nothing can be
+    # returned, so it cannot show either way.
+    (("UNREADABLE", "UNREADABLE", "INSPECT: {first}", "NEXT: writer\nPASSAGES: {first}", "DRAFT"), None,
      ["INSPECT: 1", "NEXT: writer (PASSAGES: 1)"], {"all": 1, "used": 0, "not_accept_after": 0}),
     # The run's last decision: nothing follows it.
-    (("NEXT: writer", "DECLINE", "INSPECT: {first}"), Budget(max_calls=4, max_attempts=3),
-     ["NEXT: writer", "INSPECT: 1"], {"all": 1, "used": 0, "not_accept_after": 0}),
+    (("DECLINE", "INSPECT: {first}"), Budget(max_calls=3, max_attempts=3),
+     ["INSPECT: 1"], {"all": 1, "used": 0, "not_accept_after": 0}),
 ])
 def test_inspect_is_counted_with_whether_anything_but_accepting_followed(corpus: Path, worker, monkeypatch, replies,
                                                                        budget, decisions, inspect) -> None:
     if budget is not None:
         monkeypatch.setattr(graphs, "ASK_BUDGET", budget)
     first = chunk_of(corpus, FIRST)
-    drafts = {"DRAFT": cite(f"{GOOD} [1].", (1, first, GOOD)), "DECLINE": {"answer": "Not said.", "citations": []}}
+    drafts = {"DRAFT": cite(f"{GOOD} [1].", (1, first, GOOD)), "DECLINE": DECLINED,
+              "UNREADABLE": FormatError("no", "an answer")}
     script = [drafts.get(reply) or reply.format(first=first) for reply in replies]
     record = answer(worker, Named("Machine translation results", *script))
     assert record["status"] == ("complete" if budget is None else "budget_exhausted")
@@ -223,10 +223,10 @@ def failed_draft(corpus: Path) -> dict:
 
 def test_the_verifiers_decisions_on_failed_checks_are_counted_and_each_attempt_kept(corpus: Path, worker) -> None:
     first = chunk_of(corpus, FIRST)
-    record = answer(worker, Named("Machine translation results", "NEXT: writer", failed_draft(corpus),
+    record = answer(worker, Named("Machine translation results", failed_draft(corpus),
                                   "ACTION: [2] repair\nNEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD))))
     assert record["status"] == "complete" and record["verifier_decisions"] == {"repair": 1}
-    assert record["team"] == ["describer", "lead", "writer", "verifier", "writer"]
+    assert record["team"] == ["describer", "writer", "verifier", "writer"]
     assert [(a["number"], a["mode"], a["revises"], a["failed"]) for a in record["attempts"]] == [
         (1, "write", None, 1), (2, "repair", 1, 0)]
     assert record["returned"] == 2 and record["shown"]["verified"] == 1
@@ -234,7 +234,7 @@ def test_the_verifiers_decisions_on_failed_checks_are_counted_and_each_attempt_k
 
 def test_a_failed_citation_the_verifier_never_saw_is_counted_undecided(corpus: Path, worker, monkeypatch) -> None:
     monkeypatch.setattr(graphs, "ASK_BUDGET", Budget(max_calls=12, max_attempts=1))  # no repair could follow
-    record = answer(worker, Named("Machine translation results", "NEXT: writer", failed_draft(corpus), "FINAL: 1"))
+    record = answer(worker, Named("Machine translation results", failed_draft(corpus), "FINAL: 1"))
     assert record["status"] == "complete" and record["verifier_decisions"] == {"undecided": 1}
 
 
@@ -245,8 +245,7 @@ def test_the_worker_runs_on_the_model_it_is_given_and_reads_its_digest_for_every
 
     def roles(llm=None, **options):
         given.append(llm)
-        return Named("Machine translation results", "ABSTAIN: not here", "Machine translation results",
-                     "ABSTAIN: not here", "Machine translation results", "ABSTAIN: not here")
+        return Named(*("Machine translation results", DECLINED, "ABSTAIN: not here") * 3)
 
     monkeypatch.setattr(v2_arms, "RoleCompletion", roles)
     monkeypatch.setattr(v2_arms, "FastEmbedEmbedder", lambda **options: Embedder())
@@ -259,11 +258,12 @@ def test_the_worker_runs_on_the_model_it_is_given_and_reads_its_digest_for_every
     assert given == ["a-model"] and made.settings["llm"] == "a-model"
     # A model pulled between two runs shows in the next record; one it cannot read is missing.
     assert [record["digest"] for record in records] == ["before", "after", None]
+    assert [record["status"] for record in records] == ["abstained"] * 3
 
 
 def test_an_abstention_case_hides_its_answering_paper_from_the_run(corpus: Path, worker) -> None:
     first, second = chunk_of(corpus, FIRST), chunk_of(corpus, SECOND)
-    model = Named("Dropout settings", "ABSTAIN: the passages are about dropout")
+    model = Named("Dropout settings", DECLINED, "ABSTAIN: the passages are about dropout")
     record = answer(worker, model, "abst")
     assert record["status"] == "abstained" and record["answer"] is None
     assert (record["decisions"], record["reason"]) == (["ABSTAIN"], "the passages are about dropout")
@@ -273,7 +273,7 @@ def test_an_abstention_case_hides_its_answering_paper_from_the_run(corpus: Path,
 
 
 def test_replies_the_lead_could_not_use_are_recorded_as_such(worker) -> None:
-    record = answer(worker, Named("Machine translation results", "I am thinking.", "Still thinking."))
+    record = answer(worker, Named("Machine translation results", DECLINED, "I am thinking.", "Still thinking."))
     assert record["status"] == "incomplete_protocol_failure" and record["decisions"] == ["unusable"]
 
 
@@ -285,7 +285,7 @@ def test_a_failed_run_is_recorded_against_whoever_failed_it(worker, tmp_path: Pa
     record = answer(worker, Named("Machine translation results", raised))
     assert record["status"] == "error" and record["error_kind"] == kind
     assert record["error"] == f"{type(raised).__name__}: {raised}"
-    assert record["calls"] == 2  # the describer's, and the Lead's that failed
+    assert record["calls"] == 2  # the describer's, and the writer's that failed
     with checkpoints(tmp_path / "v2-checkpoints.db") as saver:
         assert threads(saver) == []
 

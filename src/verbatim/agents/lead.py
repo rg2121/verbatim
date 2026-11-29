@@ -91,7 +91,6 @@ def lead_view(question: str, *, subject: str | None, closeness: float | None,
               notes: Sequence[Note], limits: str, steps: Sequence[str], writer_default: int = 0,
               answers: Mapping[int, str] | None = None, hidden: int = 0,
               instructions: Sequence[str] = (), shape: str | None = None, last_call: bool = False,
-              later: Sequence[str] = (),
               research: Sequence[tuple[str, str, int]] = (), needs: int | None = None,
               research_first: bool = False) -> str:
     """What the Lead reads before each decision. `board` and `inspected` are
@@ -102,12 +101,10 @@ def lead_view(question: str, *, subject: str | None, closeness: float | None,
     shown. Passages, answers and notes are each marked as data (I7).
     `instructions` are what the asker asked of the run (ask --plan, --tools),
     and `shape` the question's shape by v1's rule, a hint. `last_call` says this
-    decision is the run's last model call. `later` are research steps offered once
-    the first attempt is written (contract.lead_action_refused). `research`
-    is each research step's brief with how many passages it found
-    (graphs.research_found), and `needs` the passages a part wants (team --needs).
-    `research_first` says a team run researches before the Lead may abstain
-    (contract.researches_first)."""
+    decision is the run's last model call. `research` is each research step's
+    brief with how many passages it found (graphs.research_found), and `needs`
+    the passages a part wants (team --needs). `research_first` says a team run
+    researches before the Lead may abstain (contract.researches_first)."""
     shown = [f"QUESTION: {question}", *(f"ASKED OF YOU: {line}" for line in instructions),
              "", "FACTS (computed by code):"]
     if shape in SHAPES:
@@ -162,8 +159,7 @@ def lead_view(question: str, *, subject: str | None, closeness: float | None,
         shown += [as_data("passage", row["text"], id=row["chunk_id"]) for row in inspected]
     shown += ["", f"LIMITS: {limits}", "", "NOTES (written by other agents):" if notes else "NOTES: none"]
     shown += [as_data("note", note.text, **{"from": note.agent}) for note in notes]
-    shown += ["", f"STEPS YOU CAN QUEUE: {', '.join(steps)}"
-              + (f"; {' and '.join(later)} after the first attempt" if later else ""),
+    shown += ["", f"STEPS YOU CAN QUEUE: {', '.join(steps)}",
               "Return an attempt with FINAL once one may be returned, the check found nothing to fix "
               "in it, and it answers the question.",
               *(["THIS IS THE RUN'S LAST MODEL CALL: no step can run after it. Return an attempt with "

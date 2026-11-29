@@ -287,20 +287,14 @@ MAX_QUEUE = 4
 MAX_INSPECT = 4
 
 
-def writer_first(*, plain: bool, tried: bool, board: bool) -> bool:
-    """Whether research waits for the writer: in a plain ask (not --plan, --tools
-    or --deep), until the writer has been tried on the opening search, while the
-    board holds something to write from. A writer whose answer could not be read
-    has been tried."""
-    return plain and not tried and board
-
-
-def writes_next(*, research_once: bool, researched: bool, tried: bool, board: bool) -> bool:
-    """Whether code sends a team run (`research_once`) to the writer without asking
-    the Lead: once its research has run and before the writer has been tried,
-    while the board holds something to write from, as v1's team writes from what
-    research found."""
-    return research_once and researched and not tried and board
+def writes_next(*, plain: bool, research_once: bool, researched: bool, tried: bool, board: bool) -> bool:
+    """Whether code sends a run to the writer without asking the Lead, until the
+    writer has been tried, while the board holds something to write from: a plain
+    ask (not --plan, --tools or --deep) at once, as v1's ask writes from its
+    opening search, and a team run (`research_once`) once its research has run,
+    as v1's team writes from what research found. A writer whose answer could not
+    be read has been tried."""
+    return board and not tried and (plain or (research_once and researched))
 
 
 def researches_first(*, research_once: bool, researched: bool, research: bool) -> bool:
@@ -312,16 +306,14 @@ def researches_first(*, research_once: bool, researched: bool, research: bool) -
 def lead_action_refused(action: Next | Inspect | Final | Abstain, *, board: Collection[str],
                         attempts: Sequence[Attempt], steps: Sequence[str] = LEAD_STEPS,
                         attempts_left: int | None = None, research_calls: int | None = None,
-                        writer_first: bool = False, research_first: bool = False) -> str | None:
+                        research_first: bool = False) -> str | None:
     """Why the Lead may not take `action` now, or None if it may. `board` holds the
     ids of the passages found so far, `attempts` what has been written, `steps`
     the agents this run's Lead can send work to, `attempts_left` the writer
     attempts the budget still allows, and `research_calls` the model calls
-    research could spend (None: no limit). While the writer goes first
-    (`writer_first`, a plain ask) research is refused, and while research goes
-    first (`research_first`, a team run) abstaining is; the graph works both out
-    once (contract.writer_first, researches_first) for this and for the Lead's
-    view."""
+    research could spend (None: no limit). While research goes first
+    (`research_first`, a team run) abstaining is refused; the graph works that
+    out once (contract.researches_first) for this and for the Lead's view."""
     if isinstance(action, Next):
         writers = action.steps.count("writer")
         if attempts_left is not None and writers > attempts_left:
@@ -329,9 +321,6 @@ def lead_action_refused(action: Next | Inspect | Final | Abstain, *, board: Coll
                     if attempts_left == 0 else
                     f"only {attempts_left} writer attempt{'s' * (attempts_left != 1)} left")
         research = sum(step in RESEARCH_STEPS for step in action.steps)
-        if research and writer_first:
-            return ("the writer goes first in this run, from the passages the opening search found: "
-                    "queue the writer, and research after its attempt if the attempt falls short")
         if research and research_calls is not None and research_calls < RESEARCH_MIN:
             return ("no model calls are left for research: the rest are kept for a writer step and "
                     "your last decision. Write, or return an attempt with FINAL, or ABSTAIN")

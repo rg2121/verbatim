@@ -13,7 +13,8 @@ The parser reads what the local model was seen to write: a NEXT line that names
 another decision (NEXT: INSPECT: <ids>), ids or a BRIEF on the NEXT line, a
 CLAIM line written as SKEPTIC:, an optional argument given as None, arguments on
 the CALL line, a DONE followed by a list, an ACTIONS: header over its decisions,
-a long INSPECT list cut off in its last id (the whole ids are read).
+a long INSPECT list cut off in its last id (the whole ids are read), a second
+decision line under the Lead's first (the reply is read up to it).
 """
 
 from __future__ import annotations
@@ -166,10 +167,15 @@ def ask_twice(ask: Callable[[str, str], str], system: str, user: str,
 
 def parse_lead(reply: str) -> Next | Inspect | Final | Abstain:
     """The Lead's one decision: NEXT (with a BRIEF per researcher, a CLAIM per
-    skeptic, and PASSAGES), INSPECT, FINAL or ABSTAIN."""
+    skeptic, and PASSAGES), INSPECT, FINAL or ABSTAIN. The reply is asked to
+    start with its decision, so of several the first is read, with the lines
+    above the next (the fourth dev pilot: a usable NEXT with an INSPECT under it)."""
     found = [replace(line, key=STEP_LINES.get(line.key, line.key)) for line in _named(lines(reply))]
     chosen = _decision(found, LEAD_DECISIONS, "reply with exactly one decision line: NEXT:, "
-                                              "INSPECT:, FINAL: or ABSTAIN:")
+                                              "INSPECT:, FINAL: or ABSTAIN:", first=True)
+    after = next((line.start for line in found if line.start > chosen.start and line.key in LEAD_DECISIONS
+                  and line.value and (line.key, line.value) != (chosen.key, chosen.value)), None)
+    found = [line for line in found if after is None or line.start < after]
     key, value = chosen.key, chosen.value
     if key == "NEXT":
         return _queue(found, value)
@@ -397,11 +403,12 @@ def _actions(value: str) -> list[CitationDecision]:
     return decided
 
 
-def _decision(found: Sequence[Line], keys: tuple[str, ...], error: str, *, read_once: bool = True) -> Line:
+def _decision(found: Sequence[Line], keys: tuple[str, ...], error: str, *, read_once: bool = True,
+              first: bool = False) -> Line:
     """The one decision line among `keys`: a bare line over bulleted ones, which
-    a model weighing options writes. With `read_once`, a line with no value is a
-    heading, not a decision, while another line has one, and a decision written
-    twice is read once."""
+    a model weighing options writes; with `first`, the first of several bare
+    lines. With `read_once`, a line with no value is a heading, not a decision,
+    while another line has one, and a decision written twice is read once."""
     decisions = [line for line in found if line.key in keys]
     if read_once:
         if any(line.value for line in decisions):
@@ -413,7 +420,7 @@ def _decision(found: Sequence[Line], keys: tuple[str, ...], error: str, *, read_
                 once[(line.key, line.value)] = line
         decisions = sorted(once.values(), key=lambda line: line.start)
     bare = [line for line in decisions if not line.bulleted]
-    chosen = bare if len(bare) == 1 else decisions
+    chosen = bare[:1] if first and bare else bare if len(bare) == 1 else decisions
     if len(chosen) != 1:
         raise ProtocolError(f"{error} (this reply had {len(decisions)})")
     return chosen[0]

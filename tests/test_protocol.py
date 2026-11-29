@@ -43,7 +43,7 @@ def test_the_lead_inspects_finishes_or_abstains() -> None:
 
 @pytest.mark.parametrize(("reply", "says"), [
     ("I think we should write now.", "exactly one"),
-    ("NEXT: writer\nFINAL: 1", "exactly one"),
+    ("- NEXT: writer\n- FINAL: 1", "exactly one"),
     ("NEXT:", "names the steps"),
     ("INSPECT: the first passage", "passage ids"),
     ("FINAL: the best one", "number of the attempt"),
@@ -93,8 +93,6 @@ def test_bulleted_reasoning_does_not_count_as_the_decision() -> None:
     reply = ("Options:\n- NEXT: researcher would cost 2 calls\n- INSPECT: not needed yet\n"
              "NEXT: writer\n")
     assert parse_lead(reply) == Next(steps=("writer",))
-    with pytest.raises(ProtocolError, match="exactly one"):
-        parse_lead("NEXT: writer\nNEXT: researcher\nBRIEF: x")
 
 
 def test_final_reads_the_attempt_it_names() -> None:
@@ -226,9 +224,8 @@ def test_a_decision_written_twice_or_beside_empty_lines_is_read_once() -> None:
     # NEXT: writer again; that was refused as three decisions.
     assert parse_lead("NEXT: writer\nPASSAGES: \nINSPECT: \nNEXT: writer") == Next(steps=("writer",))
     assert parse_lead(f"FINAL: 1\nINSPECT:\n- FINAL: 1") == Final(1)
-    # Two different decisions are still one too many.
-    with pytest.raises(ProtocolError, match="exactly one"):
-        parse_lead(f"NEXT: verifier\nINSPECT: {ID1}\nNEXT: writer")
+    # Of two different decisions the first is read (the fourth dev pilot).
+    assert parse_lead(f"NEXT: verifier\nINSPECT: {ID1}\nNEXT: writer") == Next(steps=("verifier",))
     # An empty decision line alone still says what it needs.
     with pytest.raises(ProtocolError, match="passage ids"):
         parse_lead("INSPECT:")
@@ -285,3 +282,37 @@ def test_an_inspect_whose_reply_was_cut_off_mid_id_reads_the_whole_ids() -> None
     assert parse_lead("INSPECT: " + ", ".join(named) + ", 0123abcd9") == Inspect(ids=tuple(named))
     with pytest.raises(ProtocolError, match="cut short"):  # anywhere else it is still an error
         parse_lead(f"INSPECT: 0123abcd9, {named[0]}")
+
+
+# -- the fourth dev pilot ------------------------------------------------------------------------
+
+
+def test_a_reply_is_read_up_to_its_second_decision_line() -> None:
+    # All three protocol failures, two of them first turns of a plain ask and one a team
+    # run's plan, were a usable NEXT with an INSPECT line under it, written twice; INSPECT
+    # was never a decision in the 60 dev runs. The reply is asked to start with its decision.
+    named = [f"{n:x}" * 16 for n in range(1, 9)]
+    reply = ("NEXT: researcher, researcher, researcher, skeptic\n"
+             "BRIEF: the functionality and benefits of knowledge graphs\n"
+             "BRIEF: how cost-efficient deployment is achieved for knowledge graphs\n"
+             "BRIEF: the retrieval limitations of knowledge graphs\n"
+             "CLAIM: deployment limitations restrict retrieval completeness\n"
+             "INSPECT: " + ", ".join(named))
+    assert parse_lead(reply) == Next(
+        steps=("researcher", "researcher", "researcher", "skeptic"),
+        briefs=("the functionality and benefits of knowledge graphs",
+                "how cost-efficient deployment is achieved for knowledge graphs",
+                "the retrieval limitations of knowledge graphs"),
+        claims=("deployment limitations restrict retrieval completeness",))
+    assert parse_lead("NEXT: writer\nINSPECT: " + ", ".join(named)) == Next(steps=("writer",))
+    # The lines under the second decision go with it, unread; lines above the first are read.
+    assert parse_lead(f"NEXT: writer\nINSPECT: {ID1}\nPASSAGES: {ID2}") == Next(steps=("writer",))
+    assert parse_lead("NEXT: writer\nNEXT: researcher\nBRIEF: x") == Next(steps=("writer",))
+    assert parse_lead(f"PASSAGES: {ID1}\nNEXT: writer\nFINAL: 1") == Next(steps=("writer",), passages=(ID1,))
+    assert parse_lead(f"FINAL: 2\nNEXT: writer\nPASSAGES: {ID1}") == Final(2)
+    # A copy of the decision does not end it, and a bare decision is still read over bulleted options.
+    assert parse_lead("NEXT: researcher\nNEXT: researcher\nBRIEF: x") == Next(steps=("researcher",), briefs=("x",))
+    assert parse_lead(f"- INSPECT: {ID1}\nFINAL: 1\nNEXT: writer") == Final(1)
+    # What cannot be read in the first decision is still sent back.
+    with pytest.raises(ProtocolError, match="passage ids"):
+        parse_lead("INSPECT: the first one\nNEXT: writer")

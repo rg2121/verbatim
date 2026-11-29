@@ -1231,18 +1231,24 @@ def test_what_a_result_rests_on_is_its_returned_attempts_passages_or_else_the_op
 # -- after the M3b trial: a plain ask writes first, and research steps are capped --------------
 
 
-def test_a_run_that_writes_first_offers_research_only_after_its_first_attempt(store) -> None:
-    declined = {"answer": "Not said.", "citations": []}  # an attempt, but not a clean one
-    model = Model("Machine translation results", "NEXT: researcher\nBRIEF: more on BLEU", "NEXT: writer",
-                  declined, "NEXT: researcher\nBRIEF: more on BLEU", "DONE: nothing more", "FINAL: 1")
+def test_code_sends_a_plain_ask_to_the_writer_before_the_lead_is_asked(store) -> None:
+    # The fourth dev pilot: the Lead's first turn in a plain ask was NEXT: writer in 171 of 181
+    # runs (pilots 2-4) and both its replies unusable in 9; v1 writes at once.
+    first = chunk_of(store, FIRST)
+    model = Model("Machine translation results", cite(f"{GOOD} [1].", (1, first, GOOD)))
+    outcome = ask(store, model, plain=True, v1_moves=True)
+    assert outcome.status == COMPLETE and outcome.returned == 1
+    assert [kind for kind, _, _ in model.calls] == ["judge", "complete"]  # v1's two calls
+    assert not any(step.kind == "decision" for step in outcome.ledger)
+    # An attempt that falls short goes to the Lead, with every step on offer.
+    declined = {"answer": "Not said.", "citations": []}
+    model = Model("Machine translation results", declined, "NEXT: researcher\nBRIEF: more on BLEU",
+                  "DONE: nothing more", "FINAL: 1")
     outcome = ask(store, model, plain=True)
     assert outcome.status == COMPLETE and outcome.returned == 1
-    assert ("STEPS YOU CAN QUEUE: writer, verifier; researcher and skeptic after the first attempt\n"
-            in model.calls[1][2])
-    assert "the writer goes first" in model.calls[2][2]  # the research it queued went back to it
-    assert "STEPS YOU CAN QUEUE: researcher, skeptic, writer, verifier\n" in model.calls[4][2]
+    assert "STEPS YOU CAN QUEUE: researcher, skeptic, writer, verifier\n" in model.calls[2][2]
     assert [s.name for s in outcome.ledger if s.kind == "model"] == [
-        "describer", "lead", "lead", "writer", "lead", "researcher", "lead"]
+        "describer", "writer", "lead", "researcher", "lead"]
 
 
 def test_with_nothing_to_write_from_a_run_that_writes_first_may_research_first(store) -> None:
@@ -1682,16 +1688,17 @@ def test_a_team_run_researches_before_it_may_abstain(store) -> None:
 
 
 def test_a_plain_ask_may_research_once_its_writer_has_been_tried(store) -> None:
-    # The writer goes first; one whose answer could not be read has gone, and research may follow.
+    # Code sends the writer first; one whose answer could not be read has gone, and the Lead
+    # is asked, with research on offer.
     from verbatim.answers import FormatError
 
     first = chunk_of(store, FIRST)
-    model = Model("Machine translation results", "NEXT: writer", FormatError("no", "a"), FormatError("no", "b"),
+    model = Model("Machine translation results", FormatError("no", "a"), FormatError("no", "b"),
                   "NEXT: researcher\nBRIEF: more on BLEU", "CALL: search_chunks\nquery: BLEU",
                   "DONE: found the BLEU score", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)))
     outcome = ask(store, model, plain=True, v1_moves=True)
     assert outcome.status == COMPLETE and outcome.returned == 1
-    assert "STEPS YOU CAN QUEUE: researcher, skeptic, writer, verifier\n" in model.calls[4][2]
+    assert "STEPS YOU CAN QUEUE: researcher, skeptic, writer, verifier\n" in model.calls[3][2]
 
 
 def test_an_inspect_naming_more_than_four_reads_first_the_passages_not_read_before(tmp_path: Path) -> None:

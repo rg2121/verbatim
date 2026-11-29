@@ -161,9 +161,7 @@ def test_one_passage_not_shown_is_one() -> None:
     assert "1 more passage, found lower in the searches that found these, is not shown." in view(hidden=1)
 
 
-def test_steps_kept_for_after_the_first_attempt_are_named_as_such() -> None:
-    shown = view(steps=("writer", "verifier"), later=("researcher", "skeptic"))
-    assert "STEPS YOU CAN QUEUE: writer, verifier; researcher and skeptic after the first attempt\n" in shown
+def test_the_steps_on_offer_are_listed() -> None:
     assert "STEPS YOU CAN QUEUE: writer, researcher\n" in view()
 
 
