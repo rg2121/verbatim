@@ -225,7 +225,8 @@ def _split_inline(value: str) -> tuple[str, dict[str, list[str]]]:
     """A NEXT value's steps, and the BRIEF, CLAIM and PASSAGES written on its line.
     Steps written after one of them, set off by a comma or a "then", are steps."""
     parts = INLINE_KEY.split(value)
-    head, inline = parts[0], {}
+    head = parts[0]
+    inline: dict[str, list[str]] = {}
     for key, text in zip(parts[1::2], parts[2::2], strict=True):
         trailing = TRAILING_STEPS.search(text)
         if trailing is not None:

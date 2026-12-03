@@ -595,7 +595,7 @@ def researching(spec: AgentSpec) -> Any:
         deps = runtime.context
         queue = list(state.get("queue", []))[1:]
         at = [*deps.at, *position()]
-        pending = list(state.get(spec.brief_from) or [])  # type: ignore[misc]
+        pending = list(state.get(spec.brief_from) or [])
         task = pending[0] if pending else ""
         # Kept back: an answer's calls, and the calls each research step queued after it needs.
         keep = RESEARCH_KEEPS + RESEARCH_MIN * sum(step in RESEARCH_STEPS for step in queue)

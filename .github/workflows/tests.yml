@@ -2,7 +2,8 @@ name: tests
 
 on:
   push:
-    branches: [main]
+    # v2 until it merges (M8): its pushes are checked as main's are.
+    branches: [main, v2]
   pull_request:
 
 jobs:
@@ -18,6 +19,9 @@ jobs:
         # Unused and missing names, and lines past 120 columns; the frozen
         # evaluation files are left as pinned (pyproject.toml, [tool.ruff]).
         run: uv run --frozen ruff check .
+      - name: Type check
+        # Gradually: the packages listed in pyproject.toml, [tool.mypy], so far the agents.
+        run: uv run --frozen mypy
       - name: Run the test suite
         # The suite is deliberately offline: every network and model call is
         # behind an injectable seam, so CI needs no arXiv, no Ollama and no

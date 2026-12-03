@@ -186,7 +186,7 @@ def editor(state: ReportState, runtime: Runtime[ReportDeps]) -> Command:
                    update={"plan": plan, "ledger": meter.steps})
 
 
-def section_team(brief: SectionBrief, runtime: Runtime[ReportDeps]) -> dict[str, Any]:
+def section_team(state: SectionBrief, runtime: Runtime[ReportDeps]) -> dict[str, Any]:
     """One section: a plain ask of its heading through the answer graph, through a
     connection of its own, since it may run on another thread. It returns only keys
     with a reducer: its result, kept under (index, round), and its ledger, each step
@@ -194,19 +194,19 @@ def section_team(brief: SectionBrief, runtime: Runtime[ReportDeps]) -> dict[str,
     key and its own checkpoints hold them as the run does. Its steps reach the run's
     log however it ends (I5)."""
     deps = runtime.context
-    at = position(branch=brief["index"])
+    at = position(branch=state["index"])
     taken: list[Step] = []
-    _tell(deps, "working", index=brief["index"], heading=brief["heading"])
+    _tell(deps, "working", index=state["index"], heading=state["heading"])
     try:
         with deps.scope.for_thread() as scope:
-            state = ANSWER.invoke({"question": brief["heading"], "settings": {}},
-                                  context=section_deps(deps, scope, brief, taken, at=at))
+            answered = ANSWER.invoke({"question": state["heading"], "settings": {}},
+                                     context=section_deps(deps, scope, state, taken, at=at))
     finally:
         if deps.sink is not None:
             deps.sink.extend(taken)
-    result = section_result(brief, state)
+    result = section_result(state, answered)
     _tell(deps, "section", index=result.index, heading=result.heading, status=result.status)
-    return {"sections": [result], "ledger": list(state.get("ledger", []))}
+    return {"sections": [result], "ledger": list(answered.get("ledger", []))}
 
 
 def section_deps(deps: ReportDeps, scope: ScopedCorpus, brief: SectionBrief, sink: list[Step], *,

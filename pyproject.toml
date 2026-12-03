@@ -38,6 +38,7 @@ langgraph = [
 
 [dependency-groups]
 dev = [
+  "mypy>=2.4,<2.5",
   "pytest>=8.0",
   "ruff>=0.14,<0.15",
 ]
@@ -60,6 +61,17 @@ extend-select = ["E501"]
 "tests/*" = ["F811"]
 # Experiment scripts: the rules that find bugs, not those of style.
 "evals/*" = ["E501", "E731", "E741"]
+
+[tool.mypy]
+# Gradual: the agents package is checked. A module it imports is read for its types, but
+# its errors are not reported until it is added to `files`.
+files = ["src/verbatim/agents"]
+mypy_path = "src"
+python_version = "3.11"
+follow_imports = "silent"
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
 
 [build-system]
 requires = ["uv_build>=0.7.0,<0.8.0"]

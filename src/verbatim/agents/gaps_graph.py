@@ -97,7 +97,8 @@ def prospector(state: GapsState, runtime: Runtime[GapsDeps]) -> Command:
     share of what the budget has left."""
     deps = runtime.context
     ledger, steps = state.get("ledger", []), []
-    claims, rejected = list(state.get("claims") or []), []
+    claims = list(state.get("claims") or [])
+    rejected: list[str] = []
     if not claims:
         meter = Metered(deps.model, shares(deps.budget, ledger, 1)[0], deps.deadline, "prospector", position(),
                         sink=deps.sink)
@@ -117,7 +118,7 @@ def prospector(state: GapsState, runtime: Runtime[GapsDeps]) -> Command:
                          for index, (claim, share) in enumerate(zip(claims, allowances, strict=True))], update=update)
 
 
-def falsifier(brief: GapBrief, runtime: Runtime[GapsDeps]) -> dict[str, Any]:
+def falsifier(state: GapBrief, runtime: Runtime[GapsDeps]) -> dict[str, Any]:
     """One gap, as v1's Falsifier tries it (gaps.falsify): its queries, the
     searches code runs on them through the scope, and the writer's first draft on
     what they found, which refutes the gap only with a verified citation. The
@@ -125,7 +126,7 @@ def falsifier(brief: GapBrief, runtime: Runtime[GapsDeps]) -> dict[str, Any]:
     cannot be read refutes nothing, where v1 lost the run; one the budget cannot
     pay for leaves the gap unproven, since nothing was tested."""
     deps = runtime.context
-    gap, at = Gap(topic=brief["topic"], claim=brief["claim"]), position(branch=brief["index"])
+    gap, at = Gap(topic=state["topic"], claim=state["claim"]), position(branch=state["index"])
     steps: list[Step] = []
     searches: list[str] = []
     seen: dict[str, ChunkMatch] = {}
@@ -133,7 +134,7 @@ def falsifier(brief: GapBrief, runtime: Runtime[GapsDeps]) -> dict[str, Any]:
     stopped: OutOfBudget | None = None
     try:
         lost = lost_at(deps.lost, at)  # calls a stopped session made here, counted against its share
-        asking = Metered(deps.model, brief["allowance"], deps.deadline, "falsifier", (*at, 0), before=lost,
+        asking = Metered(deps.model, state["allowance"], deps.deadline, "falsifier", (*at, 0), before=lost,
                          sink=deps.sink)
         try:
             searches = falsifier_queries(asking.complete_text, gap, queries=deps.queries)
@@ -144,7 +145,7 @@ def falsifier(brief: GapBrief, runtime: Runtime[GapsDeps]) -> dict[str, Any]:
                 for match in scope.search(deps.embedder, query, limit=FALSIFIER_PASSAGES, max_per_paper=2):
                     seen.setdefault(match.chunk.chunk_id, match)
             if seen:
-                writing = Metered(deps.model, brief["allowance"], deps.deadline, "writer", (*at, 1),
+                writing = Metered(deps.model, state["allowance"], deps.deadline, "writer", (*at, 1),
                                   before=[*lost, *steps], sink=deps.sink)
                 try:
                     answer = answer_from_matches(
@@ -165,7 +166,7 @@ def falsifier(brief: GapBrief, runtime: Runtime[GapsDeps]) -> dict[str, Any]:
                                      queries=len(effort.queries), papers=len(effort.papers)):
         raise ValueError(f"a {verdict} verdict is not legal on its evidence (I6)")
     return {"ledger": steps, "findings": [GapFinding(
-        index=brief["index"], claim=gap.claim, verdict=verdict, status=BUDGET_EXHAUSTED if stopped else COMPLETE,
+        index=state["index"], claim=gap.claim, verdict=verdict, status=BUDGET_EXHAUSTED if stopped else COMPLETE,
         reason=reason, queries=effort.queries, papers=effort.papers, passages=effort.passages,
         citation=found.citation if verdict == REFUTED else None)]}
 

@@ -96,8 +96,8 @@ def run(request: str | None, deps: Deps | ReportDeps | GapsDeps, *, saver: Any =
     with holding(saver, thread_id) if saver is not None else nullcontext():
         options: dict[str, Any] = {}
         used = 0.0
-        inputs: dict[str, Any] | None = {"topic" if report or gapping else "question": request,
-                                         "settings": dict(settings or {})}
+        inputs: dict[str, Any] = {"topic" if report or gapping else "question": request,
+                                  "settings": dict(settings or {})}
         if isinstance(deps, GapsDeps):
             inputs["claims"] = list(deps.claims)
         if resume:
@@ -105,7 +105,7 @@ def run(request: str | None, deps: Deps | ReportDeps | GapsDeps, *, saver: Any =
                 raise ValueError("only a run with a checkpoint file can be resumed")
             if saver.get_tuple(config) is None:
                 raise ValueError(f"thread {thread_id!r} holds no run to resume")
-            used, inputs = time_used(saver, thread_id), None
+            used = time_used(saver, thread_id)
         elif saver is not None:
             refuse_used_thread(saver, config)
         if saver is not None:  # LangGraph 1.2.11 fails on `durability` without a checkpointer
@@ -126,7 +126,7 @@ def run(request: str | None, deps: Deps | ReportDeps | GapsDeps, *, saver: Any =
         deps = replace(deps, sink=sink)
         graph = build_report(saver) if report else build_gaps(saver) if gapping else build_ask(saver)
         try:
-            state = graph.invoke(inputs, config, context=deps, **options)
+            state = graph.invoke(None if resume else inputs, config, context=deps, **options)
         except BaseException as stopped:  # noqa: BLE001 - every failure ends in a terminal state
             # What the checkpoints hold, at every depth; any other call this session made was in a node
             # that never finished, and is kept for when the run goes on (Ctrl-C too, which then goes on).

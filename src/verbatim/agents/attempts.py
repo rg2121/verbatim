@@ -187,9 +187,9 @@ def verifier_view(draft: Draft, records: Sequence[CitationRecord], texts: Mappin
         elsewhere = next((chunk_id for chunk_id, text in texts.items() if chunk_id != record.chunk_id
                           and verify_quote(record.quote, text) is None), None)
         if elsewhere is not None:
-            named = [as_marker for chunk_id, as_marker in cited_as.values() if chunk_id == elsewhere]
+            cited_there = [as_marker for chunk_id, as_marker in cited_as.values() if chunk_id == elsewhere]
             shown.append(f"    its words are word for word in passage {elsewhere}"
-                         + (f", cited as {named[0]}" if named else ""))
+                         + (f", cited as {cited_there[0]}" if cited_there else ""))
         hint = closest_words(record.quote, texts[record.chunk_id]) if record.chunk_id in texts else None
         if hint:
             shown.append(f"    the closest words in its passage: {as_data('passage', hint)}")

@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 import time
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
@@ -57,7 +57,7 @@ class AgentSpec:
     tools: tuple[str, ...]
     max_steps: int = 4
     stance: str = "direct"
-    brief_from: str = "briefs"
+    brief_from: Literal["briefs", "claims"] = "briefs"
     last_turn: str = ""
 
 
