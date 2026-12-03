@@ -22,7 +22,9 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 import re
+import threading
 from typing import Any, TypeVar
 
 from verbatim.arxiv import Paper
@@ -50,8 +52,26 @@ class ScopedCorpus:
     def __init__(self, store: CorpusStore, hidden: Iterable[str] = ()) -> None:
         if isinstance(hidden, str):
             raise TypeError("hidden takes a list of paper ids, not one string")
-        self._store = store
+        self._one = store
         self._hidden = frozenset(self._held(written) for written in hidden)
+
+    @property
+    def _store(self) -> CorpusStore:
+        """The connection this scope reads through."""
+        return self._one
+
+    @classmethod
+    @contextmanager
+    def per_thread(cls, path: Path, hidden: Iterable[str] = ()) -> Iterator[ScopedCorpus]:
+        """The corpus scoped as ever, each thread that reads it given a connection
+        of its own, for a run LangGraph streams: it runs even one node on a thread
+        of its pool, where no other thread's connection can be used. Every one
+        closes when the block ends."""
+        scope = _ConnectionPerThread(path, hidden)
+        try:
+            yield scope
+        finally:
+            scope.close()
 
     def _held(self, written: object) -> str:
         """A paper to hide, without its version, however it was written; one the
@@ -182,3 +202,39 @@ class ScopedCorpus:
             if len(shown) >= limit or len(rows) < asked:
                 return shown[:limit]
             asked *= 2
+
+
+class _ConnectionPerThread(ScopedCorpus):
+    """A ScopedCorpus whose every thread reads through a connection of its own,
+    opened on its first read (ScopedCorpus.per_thread)."""
+
+    def __init__(self, path: Path, hidden: Iterable[str] = ()) -> None:
+        if isinstance(hidden, str):
+            raise TypeError("hidden takes a list of paper ids, not one string")
+        self._path = Path(path)
+        self._local = threading.local()
+        self._opened: list[CorpusStore] = []
+        self._lock = threading.Lock()
+        self._hidden = frozenset(self._held(written) for written in hidden)
+
+    @property
+    def _store(self) -> CorpusStore:
+        store = getattr(self._local, "store", None)
+        if store is None:
+            store = CorpusStore(self._path, any_thread=True)  # closed by whichever thread ends the run
+            self._local.store = store
+            with self._lock:
+                self._opened.append(store)
+        return store
+
+    @contextmanager
+    def for_thread(self) -> Iterator[ScopedCorpus]:
+        """Itself: each thread already reads through a connection of its own."""
+        yield self
+
+    def close(self) -> None:
+        with self._lock:
+            opened, self._opened = self._opened, []
+        for store in opened:
+            store.close()
+

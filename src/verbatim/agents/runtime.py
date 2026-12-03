@@ -1,5 +1,5 @@
-"""What every v2 graph runs on: the checkpoint file, the run's limits, where a
-call was made, and v1's events.
+"""What every v2 graph runs on: the checkpoint file, the run's limits, and where
+a call was made.
 
 Calls and tokens are worked out from the ledger, not from the model clients'
 counters: the ledger is checkpointed, so a resumed run, or one in another
@@ -422,30 +422,3 @@ def threads(saver: Any) -> list[str]:
     rows = saver.conn.execute("SELECT thread_id FROM checkpoints WHERE checkpoint_ns = '' "
                               "GROUP BY thread_id ORDER BY max(checkpoint_id) DESC").fetchall()
     return [row[0] for row in rows]
-
-
-def v1_events(graph: Any, inputs: Any, config: dict[str, Any],
-              **options: Any) -> Iterator[tuple[str, dict[str, Any]]]:
-    """A run as v1's events: what the nodes emit, from any depth, in the order
-    emitted, then `done`. A run that fails, or stops short of a terminal status
-    (waiting at an interrupt, or with nothing left to run), ends with `failed`
-    first, so a half-written run never looks finished. Stream items without an
-    event name are not v1 events and are skipped."""
-    final: dict[str, Any] = {}
-    try:
-        for namespace, mode, data in graph.stream(
-                inputs, config, stream_mode=["custom", "values"], subgraphs=True, **options):
-            if mode == "values":
-                if not namespace:
-                    final = data
-            elif isinstance(data, dict) and "event" in data:
-                yield data["event"], {key: value for key, value in data.items() if key != "event"}
-    # Broad on purpose, as in v1's web page: anything else would end with `done`.
-    except Exception as error:  # noqa: BLE001
-        yield "failed", {"message": f"{type(error).__name__}: {error}"}
-    else:
-        if "__interrupt__" in final:
-            yield "failed", {"message": "the run stopped to wait for input"}
-        elif not final.get("status"):
-            yield "failed", {"message": "the run stopped without a terminal state"}
-    yield "done", {}

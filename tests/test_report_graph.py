@@ -576,3 +576,37 @@ def test_v1s_render_markdown_shows_the_report_and_marks_a_section_not_complete(s
     assert f"## {REGULARISE}\n\nThis section was not written.\n\n> [incomplete (budget)] the run's 1 model " \
            "calls are spent. Searched 2 passages in 2 papers." in shown
     assert "\n## References\n" in shown
+
+
+# -- a report streamed to a front end (M7b) -------------------------------------------
+
+
+def test_a_streamed_report_with_one_worker_shows_each_section_from_the_inside_without_deadlocking(store) -> None:
+    # Streaming adds LangGraph's waiter to the pool --workers sizes: with one worker, once a deadlock.
+    import threading
+
+    from test_ask_graph import streamed
+
+    done: dict[str, Any] = {}
+    sections = clean(store)  # made here: the fixture's connection is this thread's alone
+
+    def go() -> None:
+        try:
+            with ScopedCorpus.per_thread(store.path) as scope:
+                deps = ReportDeps(scope=scope, embedder=Embedder(), model=Model(PLAN),
+                                  section_model=lambda index: sections[index], search=REPORT_SEARCH)
+                done["seen"], done["outcome"] = streamed(runner.stream(TOPIC, deps))
+        except BaseException as failure:  # noqa: BLE001 - shown by the assertion below
+            done["failure"] = failure
+
+    worker = threading.Thread(target=go, daemon=True)
+    worker.start()
+    worker.join(30)
+    assert not worker.is_alive(), "the streamed report deadlocked"
+    assert "failure" not in done, done.get("failure")
+    names = [name for name, _ in done["seen"]]
+    assert done["outcome"].status == COMPLETE and len(done["outcome"].sections) == 2
+    # Each section's own answer-graph events, from inside it, between its start and its end.
+    assert names[0] == "planned" and names[-1] == "report"
+    first = names[names.index("working"):names.index("section") + 1]
+    assert first[0] == "working" and "drafted" in first and first[-1] == "section"

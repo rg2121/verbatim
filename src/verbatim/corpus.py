@@ -153,12 +153,15 @@ class ChunkMatch:
 class CorpusStore:
     """Persistent catalogue of paper versions and verified local PDFs."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, any_thread: bool = False) -> None:
+        """`any_thread` lets another thread use or close the connection, which is
+        otherwise its maker's alone: for a connection one thread reads through and
+        another closes (agents.scoped.ScopedCorpus.per_thread)."""
         path.parent.mkdir(parents=True, exist_ok=True)
         # Kept so a worker thread can open its own connection to the same
         # database: SQLite connections belong to the thread that made them.
         self.path = Path(path)
-        self.connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT_SECONDS)
+        self.connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT_SECONDS, check_same_thread=not any_thread)
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA foreign_keys = ON")
         # WAL lets `stats` read while a long stage writes; the busy timeout makes a

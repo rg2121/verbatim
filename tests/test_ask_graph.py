@@ -25,7 +25,7 @@ from verbatim.agents.contract import (
     marking,
 )
 from verbatim.agents.ask_graph import Deps
-from verbatim.agents.runner import run
+from verbatim.agents.runner import run, stream
 from verbatim.agents.runtime import checkpoints
 from verbatim.agents.scoped import ScopedCorpus
 from verbatim.agents.state import Abstain, Inspect, Next
@@ -1740,3 +1740,38 @@ def test_an_inspect_naming_more_than_four_reads_first_the_passages_not_read_befo
 
     assert read(model.calls[2][2]) == ids[:4]
     assert read(model.calls[3][2]) == ids[4:]
+
+
+# -- a run streamed to a front end (M7b) ---------------------------------------------
+
+
+def streamed(events) -> tuple[list[tuple[str, dict]], Any]:
+    """A streamed run's events, and the Outcome it ends with, as run returns it."""
+    seen = []
+    while True:
+        try:
+            seen.append(next(events))
+        except StopIteration as ended:
+            return seen, ended.value
+
+
+def test_a_streamed_run_yields_the_graphs_events_in_order_then_ends_as_run_does(store) -> None:
+    first = chunk_of(store, FIRST)
+    replies = ("Machine translation results", "NEXT: writer", cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1")
+    with ScopedCorpus.per_thread(store.path) as scope:
+        deps = Deps(scope=scope, embedder=Embedder(), model=Model(*replies), search=SEARCH)
+        seen, outcome = streamed(stream(QUESTION, deps))
+    assert [name for name, _ in seen] == ["searched", "decided", "drafted", "decided", "finished"]
+    assert seen[-1][1] == {"status": COMPLETE, "attempt": 1}
+    ran = ask(store, Model(*replies))
+    assert (outcome.status, outcome.returned, outcome.answer.text) == (ran.status, ran.returned, ran.answer.text)
+    assert [step.name for step in outcome.ledger] == [step.name for step in ran.ledger]
+
+
+def test_a_streamed_run_that_fails_ends_in_error_as_run_does(store) -> None:
+    with ScopedCorpus.per_thread(store.path) as scope:
+        deps = Deps(scope=scope, embedder=Embedder(), model=Model("Machine translation", RuntimeError("down")),
+                    search=SEARCH)
+        seen, outcome = streamed(stream(QUESTION, deps))
+    assert outcome.status == ERROR and isinstance(outcome.error, RuntimeError)
+    assert "finished" not in [name for name, _ in seen]

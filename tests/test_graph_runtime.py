@@ -21,10 +21,9 @@ import threading
 import time
 from typing import Annotated, Any, TypedDict
 
-from langgraph.config import get_stream_writer
 from langgraph.errors import InvalidUpdateError
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Send, interrupt
+from langgraph.types import Send
 import pytest
 
 import graph_slice
@@ -38,7 +37,6 @@ from verbatim.agents.runtime import (
     serializer,
     shares,
     time_used,
-    v1_events,
 )
 from verbatim.agents.state import (
     Allowance,
@@ -480,78 +478,7 @@ def test_state_a_checkpoint_would_not_give_back_is_refused_before_any_run() -> N
     require_checkpointable(graph_slice.RunState, graph_slice.SectionState, graph_slice.SectionBrief)
 
 
-# -- streaming and determinism ----------------------------------------------------------
-
-
-def test_events_stream_from_inside_the_wrappers_as_v1_names_in_order() -> None:
-    deps = Deps(model=ScriptedModel(delay=lambda key: random.uniform(0, 0.005)),
-                script=Script(send_back=(1,)))
-    events = list(v1_events(build(), {"topic": "t"}, {"configurable": {"thread_id": "s"}},
-                            context=deps))
-    names = [name for name, _ in events]
-    assert set(names) == {"working", "section", "report", "done"}
-    assert names[-2:] == ["report", "done"]
-    for index in range(3):
-        assert [n for n, p in events if p.get("index") == index] == (
-            ["working", "section"] * (2 if index == 1 else 1))
-    # "working" comes from inside the section graph the wrapper runs.
-    raw = [(ns, data) for ns, mode, data in build().stream(
-        {"topic": "t"}, {"configurable": {"thread_id": "r"}}, context=Deps(model=ScriptedModel()),
-        stream_mode=["custom"], subgraphs=True) if data["event"] == "working"]
-    assert len(raw) == 3 and all(ns and ns[0].startswith("section_team:") for ns, _ in raw)
-
-
-def test_a_failure_ends_the_stream_with_failed_so_a_partial_run_never_looks_finished() -> None:
-    events = list(v1_events(build(), {"topic": "t"}, {"configurable": {"thread_id": "f"}},
-                            context=Deps(model=ScriptedModel(fail_on="writer"))))
-    names = [name for name, _ in events]
-    assert names[-2:] == ["failed", "done"] and "report" not in names
-    assert "scripted failure in writer" in events[-2][1]["message"]
-
-
-def test_a_run_that_ends_without_a_terminal_state_does_not_look_finished() -> None:
-    # An Editor that plans nothing fans out to no one: the run just stops.
-    events = list(v1_events(build(), {"topic": "t"}, {"configurable": {"thread_id": "e"}},
-                            context=Deps(model=ScriptedModel(), script=Script(plan=()),
-                                         budget=Budget(max_calls=5))))
-    assert events == [("failed", {"message": "the run stopped without a terminal state"}),
-                      ("done", {})]
-
-
-def test_a_run_waiting_at_an_interrupt_does_not_look_finished(tmp_path) -> None:
-    class Plain(TypedDict, total=False):
-        answer: str
-
-    graph = StateGraph(Plain)
-    graph.add_node("ask", lambda state: {"answer": interrupt("approve the outline?")})
-    graph.add_edge(START, "ask")
-    graph.add_edge("ask", END)
-    with checkpoints(tmp_path / "checkpoints.db") as saver:
-        events = list(v1_events(graph.compile(checkpointer=saver), {},
-                                {"configurable": {"thread_id": "i"}}))
-    assert events == [("failed", {"message": "the run stopped to wait for input"}), ("done", {})]
-
-
-def test_a_stream_item_without_an_event_name_is_skipped() -> None:
-    class Plain(TypedDict, total=False):
-        status: str
-
-    def chatty(state: Plain) -> dict:
-        get_stream_writer()({"token": "hello"})
-        return {}
-
-    def finish(state: Plain) -> dict:
-        get_stream_writer()({"event": "report"})
-        return {"status": COMPLETE}
-
-    graph = StateGraph(Plain)
-    graph.add_node("chatty", chatty)
-    graph.add_node("finish", finish)
-    graph.add_edge(START, "chatty")
-    graph.add_edge("chatty", "finish")
-    graph.add_edge("finish", END)
-    assert list(v1_events(graph.compile(), {}, {"configurable": {"thread_id": "c"}})) == [
-        ("report", {}), ("done", {})]
+# -- determinism ------------------------------------------------------------------------
 
 
 def test_the_same_replies_give_the_same_state_whatever_order_branches_finish(tmp_path) -> None:

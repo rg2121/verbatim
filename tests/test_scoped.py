@@ -11,6 +11,8 @@ from collections.abc import Callable
 import json
 import operator
 from pathlib import Path
+import sqlite3
+import threading
 from types import SimpleNamespace
 from typing import Annotated, Any, TypedDict
 
@@ -144,7 +146,7 @@ def test_a_method_nobody_listed_is_not_there(store) -> None:
         with pytest.raises(AttributeError):
             getattr(scoped, name)
     public = {name for name in dir(ScopedCorpus) if not name.startswith("_")}
-    assert public == {*ALLOWED, "search", "hidden", "for_thread"}
+    assert public == {*ALLOWED, "search", "hidden", "for_thread", "per_thread"}
 
 
 def method_calls(store) -> dict[str, tuple[tuple, dict]]:
@@ -378,3 +380,31 @@ def test_while_a_paper_is_hidden_no_reference_list_is_read(store) -> None:
 
     assert len(references(ScopedCorpus(store))) == 4
     assert references(ScopedCorpus(store, [HIDDEN])) == []
+
+
+# -- a scope for a streamed run: a connection for each thread (M7b) -------------------
+
+
+def test_a_scope_for_a_streamed_run_gives_each_thread_a_connection_of_its_own(store) -> None:
+    # LangGraph runs a streamed run's nodes on threads of its pool, where no other thread's
+    # SQLite connection can be used.
+    seen: dict[str, Any] = {}
+
+    def read(name: str) -> None:
+        seen[name] = list(scope.papers_by_id([CITER, HIDDEN])), scope._store
+
+    with ScopedCorpus.per_thread(store.path, [HIDDEN]) as scope:
+        threads = [threading.Thread(target=read, args=(name,)) for name in ("one", "two")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+        read("here")
+    # Each read through a connection of its own, and the hidden paper hidden on every one (I11).
+    assert len({id(opened) for _, opened in seen.values()}) == 3
+    assert all(papers == [CITER] for papers, _ in seen.values())
+    # Every one closed when the block ended, whichever thread opened it.
+    for _, opened in seen.values():
+        with pytest.raises(sqlite3.ProgrammingError):
+            opened.connection.execute("SELECT 1")
+    assert store.connection.execute("SELECT 1").fetchone()[0] == 1  # the caller's own is untouched

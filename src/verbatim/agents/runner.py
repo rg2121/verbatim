@@ -8,7 +8,7 @@ it was asked with, or discarded.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -87,13 +87,39 @@ def run(request: str | None, deps: Deps | ReportDeps | GapsDeps, *, saver: Any =
     checkpoints names the session that wrote it, so its time is counted session
     by session. A report's sections run `workers` at a time; a gaps run tries its
     gaps one at a time, each a step of its own (gaps_graph)."""
+    events = _runs(request, deps, saver=saver, thread_id=thread_id, settings=settings, resume=resume, streamed=False)
+    while True:
+        try:
+            next(events)
+        except StopIteration as ended:
+            return ended.value
+
+
+def stream(request: str | None, deps: Deps | ReportDeps | GapsDeps, *, saver: Any = None,
+           thread_id: str = "ask", settings: Mapping[str, Any] | None = None,
+           resume: bool = False) -> Generator[tuple[str, dict[str, Any]], None, Outcome]:
+    """`run`, streamed to a front end that shows a run as it goes: the events the
+    graph's nodes emit, from any depth, in the order emitted, then the Outcome
+    `run` would return, as the generator's value. LangGraph runs even one node of
+    a streamed run on a thread of its pool, so the corpus it reads gives each
+    thread a connection of its own (ScopedCorpus.per_thread); and a streamed
+    report takes one thread more than its workers, for the waiter streaming adds,
+    which with one worker deadlocked."""
+    return (yield from _runs(request, deps, saver=saver, thread_id=thread_id, settings=settings, resume=resume,
+                             streamed=True))
+
+
+def _runs(request: str | None, deps: Deps | ReportDeps | GapsDeps, *, saver: Any, thread_id: str,
+          settings: Mapping[str, Any] | None, resume: bool,
+          streamed: bool) -> Generator[tuple[str, dict[str, Any]], None, Outcome]:
+    """A run, invoked or streamed: `run` and `stream` are this."""
     report, gapping = isinstance(deps, ReportDeps), isinstance(deps, GapsDeps)
     turns = deps.max_turns if isinstance(deps, Deps) else MAX_LEAD_TURNS
     config: dict[str, Any] = {"configurable": {"thread_id": thread_id},
                               "recursion_limit": max(RECURSION_LIMIT, SUPERSTEPS_PER_TURN * turns),
                               "metadata": {SESSION: time.time()}}
     if isinstance(deps, ReportDeps):
-        config["max_concurrency"] = deps.workers
+        config["max_concurrency"] = deps.workers + streamed
     elif isinstance(deps, GapsDeps):  # LangGraph counts every step: each gap's, the Prospector's, the end, the input
         config["recursion_limit"] = max(config["recursion_limit"], max(deps.limit, len(deps.claims)) + 3)
     with holding(saver, thread_id) if saver is not None else nullcontext():
@@ -129,7 +155,17 @@ def run(request: str | None, deps: Deps | ReportDeps | GapsDeps, *, saver: Any =
         deps = replace(deps, sink=sink)
         graph = build_report(saver) if report else build_gaps(saver) if gapping else build_ask(saver)
         try:
-            state = graph.invoke(None if resume else inputs, config, context=deps, **options)
+            if streamed:
+                state: dict[str, Any] = {}
+                for namespace, mode, data in graph.stream(None if resume else inputs, config, context=deps,
+                                                          stream_mode=["custom", "values"], subgraphs=True, **options):
+                    if mode == "values":
+                        if not namespace:  # the run's own state, not a section's or an agent's
+                            state = data
+                    elif isinstance(data, dict) and "event" in data:
+                        yield data["event"], {key: value for key, value in data.items() if key != "event"}
+            else:
+                state = graph.invoke(None if resume else inputs, config, context=deps, **options)
         except BaseException as stopped:  # noqa: BLE001 - every failure ends in a terminal state
             # What the checkpoints hold, at every depth; any other call this session made was in a node
             # that never finished, and is kept for when the run goes on (Ctrl-C too, which then goes on).
