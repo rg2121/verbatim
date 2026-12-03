@@ -49,6 +49,7 @@ from verbatim.agents.state import (
     ledger_append,
     merge_evidence,
 )
+from verbatim.answers import Answer
 from verbatim.contracts import Budget, Cost
 
 COMPLETE = "complete"
@@ -246,8 +247,11 @@ def section_team(brief: SectionBrief, runtime: Runtime[Deps]) -> dict[str, Any]:
     """Run one section's graph on its own state; return only keys with a reducer."""
     at = list(position(branch=brief["index"]))
     out = SECTION.invoke({**brief, "at": at, "board": [], "ledger": []})
+    draft = out.get("draft", "")
     result = SectionResult(index=brief["index"], heading=brief["heading"], round=brief["round"],
-                           status=out.get("status", COMPLETE), text=out.get("draft", ""))
+                           status=out.get("status", COMPLETE),
+                           answer=Answer(question=brief["heading"], text=draft, citations=[], rejected=[])
+                           if draft else None)
     get_stream_writer()({"event": "section", "index": result.index, "heading": result.heading,
                          "status": result.status})
     return {"sections": [result], "ledger": out["ledger"], "board": out["board"]}
@@ -282,7 +286,7 @@ def shown(sections: list[SectionResult]) -> list[SectionResult]:
         rounds.setdefault(section.index, []).append(section)
     out = []
     for attempts in (rounds[index] for index in sorted(rounds)):
-        drafted = [attempt for attempt in attempts if attempt.text] or attempts
+        drafted = [attempt for attempt in attempts if attempt.answer] or attempts
         out.append(replace(drafted[-1], status=attempts[-1].status))
     return out
 
@@ -292,7 +296,7 @@ def finalize(state: RunState) -> dict[str, Any]:
     status = state.get("status") or (
         COMPLETE if sections and all(s.status == COMPLETE for s in sections) else BUDGET_EXHAUSTED)
     get_stream_writer()({"event": "report", "status": status, "sections": len(sections)})
-    return {"status": status, "result": "\n\n".join(s.text for s in sections)}
+    return {"status": status, "result": "\n\n".join(s.answer.text if s.answer else "" for s in sections)}
 
 
 def build(checkpointer: Any = None) -> Any:

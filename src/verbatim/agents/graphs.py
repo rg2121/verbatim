@@ -1,4 +1,4 @@
-"""The answer graph: v2's `ask`, in LangGraph.
+"""The answer graph, v2's `ask`, and the report graph, v2's `report`, in LangGraph.
 
     opening -> lead -> the steps the Lead queues (researcher, skeptic, writer, verifier) -> ... -> finalize
 
@@ -27,22 +27,30 @@ Every model call goes through Metered, which checks the run's limits before it,
 the second call of a retry included, and records it in the ledger after (I5);
 each of the Lead's decisions is a ledger step too, costing nothing, so its turns
 are counted whoever decides them.
+
+    editor -> section_team, one for each section, at once -> finalize
+
+- editor (code): v1's report plan, v1's own call (report.plan_sections).
+- section_team: a plain ask of the section's heading through the answer graph,
+  taking v1's moves, on its share of the report's budget.
+- finalize (code): every citation shown checked again, and the report's
+  terminal state, its worst section's (contract.report_status).
 """
 
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 import time
 from typing import Annotated, Any, TypedDict
 
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
-from langgraph.types import Command, StateSnapshot
+from langgraph.types import Command, Send, StateSnapshot
 
 from verbatim import tools
 from verbatim.agents import toolbox
@@ -77,6 +85,8 @@ from verbatim.agents.contract import (
     first_by_rank,
     kept_after_repair,
     lead_action_refused,
+    marking,
+    report_status,
     researches_first,
     skeptic_claims,
     tally,
@@ -90,6 +100,7 @@ from verbatim.agents.runtime import (
     Deadline,
     Metered,
     OutOfBudget,
+    Serialized,
     holding,
     position,
     refuse_used_thread,
@@ -111,6 +122,7 @@ from verbatim.agents.state import (
     Inspect,
     Next,
     Note,
+    SectionResult,
     Step,
     Tally,
     WriterBrief,
@@ -119,10 +131,12 @@ from verbatim.agents.state import (
     merge_evidence,
     spent,
 )
-from verbatim.answers import Answer, subject_check
+from verbatim.answers import Answer, answer_from_payload, subject_check, verify_quote
 from verbatim.contracts import Budget
-from verbatim.corpus import ChunkMatch
+from verbatim.corpus import ChunkMatch, CorpusStore
+from verbatim.evidence import describe_evidence
 from verbatim.reflection import passage_texts
+from verbatim.report import Report, ReportSection, plan_sections
 from verbatim.retrieval import default_search_options, question_shape
 
 STEPS = LEAD_STEPS  # researcher, skeptic, writer, verifier
@@ -263,7 +277,7 @@ def _meter(deps: Deps, client: Any, ledger: Sequence[Step], name: str) -> Metere
                    sink=deps.sink)
 
 
-def _log(deps: Deps, *steps: Step) -> None:
+def _log(deps: Deps | ReportDeps, *steps: Step) -> None:
     if deps.sink is not None:
         deps.sink.extend(steps)
 
@@ -394,7 +408,7 @@ def _research_calls(deps: Deps, steps: Sequence[Step], after: int = 0) -> int | 
     return None if calls is None else max(calls - after - RESEARCH_KEEPS, 0)
 
 
-def _out_of(deps: Deps, steps: Sequence[Step], stop: OutOfBudget) -> str:
+def _out_of(deps: Deps | ReportDeps, steps: Sequence[Step], stop: OutOfBudget) -> str:
     """Why the budget ended the run, in the run's terms; a step's own share
     would read "0 of 0 calls spent". The deadline says so in its own words."""
     used, budget = spent(steps), deps.budget
@@ -715,6 +729,190 @@ def _limits(meter: Metered, deadline: Deadline, attempts: int | None, research: 
     return "; ".join(left) or "none"
 
 
+# -- the report graph -------------------------------------------------------------------
+#
+# After the three dev pilots, code makes v1's moves in a report too (the M5 decisions):
+# the Editor's plan is v1's own call, and each section is a plain ask, as v1's report
+# writes a section from its own search.
+
+SECTION_BUDGET = ASK_BUDGET  # a section is a plain ask, on at most its share of the report's budget
+
+
+@dataclass
+class ReportDeps:
+    """A report run's context, never checkpointed: whoever resumes a run supplies
+    it. `model` makes the Editor's call, v1's planning call. `section_model(index)`
+    gives each section a client of its own: Metered counts a call by reading its
+    client's counters before and after it, so two sections running at once on one
+    client would each count the other's. `search`, `retrieval` and
+    `subject_check` are each section's, as Deps holds them; `sections` is how
+    many the Editor may plan, `workers` how many run at once, and `sink` the
+    run's log of ledger steps, which graphs.run gives each run."""
+
+    scope: ScopedCorpus
+    embedder: Any
+    model: Any
+    section_model: Callable[[int], Any]
+    search: dict[str, Any] = field(default_factory=dict)
+    retrieval: dict[str, Any] | None = None
+    subject_check: bool = True
+    sections: int = 4  # v1's --sections
+    budget: Budget = field(default_factory=Budget)
+    deadline: Deadline = field(default_factory=Deadline)
+    workers: int = 1  # v1's --workers
+    sink: list[Step] | None = None
+
+
+class ReportState(TypedDict, total=False):
+    topic: str
+    plan: list[str]  # the sections' headings, in the Editor's order
+    ledger: Annotated[list[Step], ledger_append]
+    sections: Annotated[list[SectionResult], keyed_append]  # every round of every section, by (index, round)
+    shown: list[SectionResult]  # what the report shows of each section, in plan order, checked again
+    status: str
+    reason: str
+    settings: dict[str, Any]  # how the run was asked, plain values, so it can be resumed
+
+
+class SectionBrief(TypedDict):
+    """What the Editor sends a section: plain values and a record, never a tuple."""
+
+    index: int
+    heading: str
+    round: int
+    allowance: Allowance
+
+
+def editor(state: ReportState, runtime: Runtime[ReportDeps]) -> Command:
+    """The plan, by v1's own call (report.plan_sections: v1's prompt and parser, and
+    the topic alone if the call fails), then a section for each heading, each with
+    an equal share of what the budget has left."""
+    deps = runtime.context
+    ledger = state.get("ledger", [])
+    meter = Metered(deps.model, shares(deps.budget, ledger, 1)[0], deps.deadline, "editor", position(),
+                    sink=deps.sink)
+    try:
+        plan = plan_sections(meter.complete_text, state["topic"], max_sections=deps.sections)
+    except OutOfBudget as stop:
+        return _finish(BUDGET_EXHAUSTED, {"ledger": meter.steps}, _out_of(deps, [*ledger, *meter.steps], stop))
+    allowances = shares(deps.budget, [*ledger, *meter.steps], len(plan))
+    get_stream_writer()({"event": "planned", "sections": plan})
+    return Command(goto=[Send("section_team", SectionBrief(index=index, heading=heading, round=0, allowance=share))
+                         for index, (heading, share) in enumerate(zip(plan, allowances, strict=True))],
+                   update={"plan": plan, "ledger": meter.steps})
+
+
+def section_team(brief: SectionBrief, runtime: Runtime[ReportDeps]) -> dict[str, Any]:
+    """One section: a plain ask of its heading through the answer graph, through a
+    connection of its own, since it may run on another thread. It returns only keys
+    with a reducer: its result, kept under (index, round), and its ledger, each step
+    keyed where the section ran, so no two sections share a key. Its steps reach
+    the run's log however it ends (I5)."""
+    deps = runtime.context
+    at = position(branch=brief["index"])
+    taken: list[Step] = []
+    get_stream_writer()({"event": "working", "index": brief["index"], "heading": brief["heading"]})
+    try:
+        with deps.scope.for_thread() as scope:
+            state = build_ask().invoke({"question": brief["heading"], "settings": {}},
+                                       context=section_deps(deps, scope, brief, taken))
+    finally:
+        _log(deps, *(_under(at, step) for step in taken))
+    result = section_result(brief, state)
+    get_stream_writer()({"event": "section", "index": result.index, "heading": result.heading,
+                         "status": result.status})
+    return {"sections": [result], "ledger": [_under(at, step) for step in state.get("ledger", [])]}
+
+
+def section_deps(deps: ReportDeps, scope: ScopedCorpus, brief: SectionBrief, sink: list[Step]) -> Deps:
+    """A section's context: a plain ask of its heading, taking v1's moves, with a
+    model client of its own and the run's deadline, on the plain ask's budget or its
+    share of the report's, whichever is less."""
+    share = brief["allowance"]
+    budget = Budget(max_calls=_least(SECTION_BUDGET.max_calls, share.calls),
+                    max_tokens=_least(SECTION_BUDGET.max_tokens, share.tokens),
+                    max_attempts=SECTION_BUDGET.max_attempts)
+    return Deps(scope=scope, embedder=deps.embedder, model=deps.section_model(brief["index"]), search=deps.search,
+                retrieval=deps.retrieval, subject_check=deps.subject_check, budget=budget, deadline=deps.deadline,
+                sink=sink, plain=True, v1_moves=True)
+
+
+def section_result(brief: SectionBrief, state: Mapping[str, Any]) -> SectionResult:
+    """What a section's run shows: its terminal state and why, the attempt it
+    returned as shown, with its counts, and the passages that attempt was written
+    from, the opening search's when it returned none."""
+    drafts = {draft.number: draft for draft in state.get("drafts", [])}
+    returned = state.get("returned")
+    passages = drafts[returned].brief.passage_ids if returned in drafts else state.get("opening", [])
+    return SectionResult(index=brief["index"], heading=brief["heading"], round=brief["round"],
+                         status=state["status"], answer=state.get("result"), reason=state.get("reason", ""),
+                         subject=state.get("subject"), closeness=state.get("closeness"),
+                         passages=tuple(passages), tally=state.get("shown"))
+
+
+def recheck(scope: ScopedCorpus, section: SectionResult) -> SectionResult:
+    """A section as the report shows it, every citation checked again against its
+    passage as the store holds it now (I1 on the final text). A quote no longer word
+    for word there is shown as v1 shows a failed one, rejected and its marker
+    [unverified], by v1's check run again on the answer as shown; with every quote
+    still there, the section is returned as it was."""
+    answer = section.answer
+    if answer is None or not answer.citations:
+        return section
+    held = {chunk.chunk_id: chunk for chunk in scope.chunks_by_id(
+        [*section.passages, *(citation.chunk_id for citation in answer.citations)])}
+    if all(citation.chunk_id in held and verify_quote(citation.quoted_text, held[citation.chunk_id].text) is None
+           for citation in answer.citations):
+        return section
+    matches = [ChunkMatch(chunk=held[chunk_id], score=0.0, snippet="")
+               for chunk_id in section.passages if chunk_id in held]
+    payload = {"answer": answer.text, "citations": [
+        {"marker": number, "chunk_id": citation.chunk_id, "quoted_text": citation.quoted_text}
+        for number, citation in enumerate(answer.citations, start=1)]}
+    checked = answer_from_payload(section.heading, matches, payload,
+                                  scope.papers_by_id(sorted({match.chunk.arxiv_id for match in matches})))
+    return replace(section, answer=replace(checked, rejected=[*answer.rejected, *checked.rejected]))
+
+
+def finish_report(state: ReportState, runtime: Runtime[ReportDeps]) -> dict[str, Any]:
+    """The report's terminal state (I2) and what it shows: each section's latest
+    round, every citation checked again. It is complete only if every section is
+    complete or abstained; otherwise it takes its worst section's state, and says
+    which sections ended so."""
+    deps = runtime.context
+    latest = {section.index: section for section in state.get("sections", [])}  # in (index, round) order
+    shown = [recheck(deps.scope, latest[index]) for index in sorted(latest)]
+    status = state.get("status") or report_status(section.status for section in shown)
+    reason = state.get("reason") or "; ".join(
+        f'section {section.index + 1}, "{section.heading}", ended {section.status}: {section.reason}'
+        for section in shown if section.status not in (COMPLETE, ABSTAINED))
+    get_stream_writer()({"event": "report", "status": status, "sections": len(shown)})
+    return {"status": status, "reason": reason, "shown": shown}
+
+
+def _under(at: Sequence[int | str], step: Step) -> Step:
+    """A step keyed where the graph that took it ran."""
+    return replace(step, key=(*at, *step.key))
+
+
+def _least(*limits: int | None) -> int | None:
+    """The tightest of these limits; None, no limit, if none is set."""
+    given = [limit for limit in limits if limit is not None]
+    return min(given) if given else None
+
+
+def build_report(checkpointer: Any = None) -> Any:
+    require_checkpointable(ReportState, SectionBrief)
+    graph = StateGraph(ReportState, context_schema=ReportDeps)
+    graph.add_node("editor", editor, destinations=("section_team", "finalize"))
+    graph.add_node("section_team", section_team)
+    graph.add_node("finalize", finish_report)
+    graph.add_edge(START, "editor")
+    graph.add_edge("section_team", "finalize")
+    graph.add_edge("finalize", END)
+    return graph.compile(checkpointer=checkpointer)
+
+
 # -- the graph and its one entry point --------------------------------------------------
 
 
@@ -736,9 +934,10 @@ def build_ask(checkpointer: Any = None) -> Any:
 
 @dataclass(frozen=True)
 class Outcome:
-    """How a run ended (I2): its terminal state, what is shown, and why. `error`
-    is what failed a run that ended in `error`, for a front end to report as v1
-    reported a failure; it is never checkpointed."""
+    """How a run ended (I2): its terminal state, what is shown, and why; for a
+    report, what it shows of each section, in plan order. `error` is what failed
+    a run that ended in `error`, for a front end to report as v1 reported a
+    failure; it is never checkpointed."""
 
     status: str
     answer: Answer | None
@@ -748,11 +947,13 @@ class Outcome:
     ledger: tuple[Step, ...]
     state: dict[str, Any]
     error: Exception | None = None
+    sections: tuple[SectionResult, ...] = ()
 
 
-def run(question: str | None, deps: Deps, *, saver: Any = None, thread_id: str = "ask",
+def run(request: str | None, deps: Deps | ReportDeps, *, saver: Any = None, thread_id: str = "ask",
         settings: Mapping[str, Any] | None = None, resume: bool = False) -> Outcome:
-    """Ask a question through the answer graph; the one entry point.
+    """Ask a question through the answer graph, or, with ReportDeps, write a report
+    on a topic through the report graph; the one entry point.
 
     A run with a checkpointer takes a thread of its own, and keeps `settings`
     (plain values: how it was asked) with its state, since Deps are never saved:
@@ -766,14 +967,19 @@ def run(question: str | None, deps: Deps, *, saver: Any = None, thread_id: str =
     failed node's included (I5). While it runs, this process holds it, and a run
     another process holds is refused (runtime.RunInProgress); each of its
     checkpoints names the session that wrote it, so its time is counted session
-    by session."""
+    by session. A report's sections run `workers` at a time."""
+    report = isinstance(deps, ReportDeps)
+    turns = MAX_LEAD_TURNS if report else deps.max_turns
     config: dict[str, Any] = {"configurable": {"thread_id": thread_id},
-                              "recursion_limit": max(RECURSION_LIMIT, SUPERSTEPS_PER_TURN * deps.max_turns),
+                              "recursion_limit": max(RECURSION_LIMIT, SUPERSTEPS_PER_TURN * turns),
                               "metadata": {SESSION: time.time()}}
+    if report:
+        config["max_concurrency"] = deps.workers
     with holding(saver, thread_id) if saver is not None else nullcontext():
         options: dict[str, Any] = {}
         used = 0.0
-        inputs: dict[str, Any] | None = {"question": question, "settings": dict(settings or {})}
+        inputs: dict[str, Any] | None = {"topic" if report else "question": request,
+                                         "settings": dict(settings or {})}
         if resume:
             if saver is None:
                 raise ValueError("only a run with a checkpoint file can be resumed")
@@ -786,20 +992,48 @@ def run(question: str | None, deps: Deps, *, saver: Any = None, thread_id: str =
             options["durability"] = "sync"
         if deps.deadline.at is None and deps.budget.max_seconds is not None:
             deps = replace(deps, deadline=Deadline.for_budget(deps.budget, used, clock=deps.deadline.clock))
+        if report and deps.workers > 1:
+            deps = replace(deps, embedder=Serialized(deps.embedder))
         sink: list[Step] = []
         deps = replace(deps, sink=sink)
-        graph = build_ask(saver)
+        graph = build_report(saver) if report else build_ask(saver)
         try:
             state = graph.invoke(inputs, config, context=deps, **options)
         except Exception as error:  # noqa: BLE001 - every failure ends in a terminal state
-            saved = _steps_in(graph.get_state(config, subgraphs=True)) if saver is not None else []
+            # A report's sections log their steps keyed where they ran, so only its own ledger is read.
+            saved = ([] if saver is None else list(graph.get_state(config).values.get("ledger", [])) if report
+                     else _steps_in(graph.get_state(config, subgraphs=True)))
             steps = {step.key: step for step in (*saved, *sink)}
             return Outcome(ERROR, None, None, f"{type(error).__name__}: {error}", None,
                            tuple(steps[key] for key in sorted(steps)), {}, error)
         if saver is not None and state.get("status") in TERMINAL_STATES:
             saver.delete_thread(thread_id)
+    if report:
+        return Outcome(state["status"], None, None, state.get("reason", ""), None, tuple(state.get("ledger", ())),
+                       state, sections=tuple(state.get("shown", ())))
     return Outcome(state["status"], state.get("result"), state.get("returned"),
                    state.get("reason", ""), state.get("shown"), tuple(state.get("ledger", ())), state)
+
+
+def as_report(outcome: Outcome, corpus: CorpusStore) -> Report:
+    """A report run as v1's Report, for v1's render_markdown: each section's answer
+    as shown, or a line saying it was not written, then what it rests on, as v1's
+    report shows it, led by the section's mark when it is not complete (I2)."""
+    sections = []
+    for section in outcome.sections:
+        matches = [ChunkMatch(chunk=chunk, score=0.0, snippet="")
+                   for chunk in corpus.chunks_by_id(list(section.passages))]
+        told = describe_evidence(corpus, section.heading, matches, subject=section.subject,
+                                 closeness=section.closeness).lines(answered=section.answer is not None)
+        if mark := marking(section.status):
+            told = [f"[{mark}] {section.reason.rstrip('.')}." if section.reason else f"[{mark}]", *told]
+        sections.append(ReportSection(
+            heading=section.heading, subject=section.subject, subject_closeness=section.closeness,
+            answer=section.answer or Answer(question=section.heading, text="This section was not written.",
+                                            citations=[], rejected=[], declined=True),
+            evidence_lines=tuple(told)))
+    return Report(topic=outcome.state.get("topic", ""), sections=sections,
+                  generated_at=datetime.now(UTC).strftime("%Y-%m-%d"))
 
 
 def shown_passages(scope: ScopedCorpus, outcome: Outcome) -> list[ChunkMatch]:

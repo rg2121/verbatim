@@ -87,15 +87,24 @@ class Evidence(Record):
 
 @dataclass(frozen=True)
 class SectionResult(Record):
-    """What one round of a section returns. Kept under (plan index, round), so a
-    section sent back keeps every attempt, and which one a report shows is decided
-    after the join (I10), never by which arrived last."""
+    """What one round of a section returns: its terminal state and why, the
+    attempt it returned as shown, with its counts (graphs.finalize), what its
+    passages are about, and the passages that attempt was written from. Kept
+    under (plan index, round), so a section sent back keeps every attempt, and
+    which one a report shows is decided after the join (I10), never by which
+    arrived last."""
 
     index: int
     heading: str
     status: str
-    text: str = ""
     round: int = 0
+    # Left out of the hash, which v1's lists cannot take; still compared.
+    answer: Answer | None = field(default=None, hash=False)
+    reason: str = ""
+    subject: str | None = None
+    closeness: float | None = None
+    passages: tuple[str, ...] = ()
+    tally: Tally | None = None
 
     @property
     def key(self) -> tuple[int, int]:

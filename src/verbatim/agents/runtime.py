@@ -118,6 +118,27 @@ def limit_reached(allowance: Allowance, steps: Sequence[Step], deadline: Deadlin
     return None
 
 
+class Serialized:
+    """One embedder for branches running at once, one call at a time, as v1's
+    report shares its embedder between its worker threads."""
+
+    def __init__(self, embedder: Any) -> None:
+        self._embedder, self._lock = embedder, threading.Lock()
+
+    @property
+    def model(self) -> Any:
+        with self._lock:
+            return self._embedder.model
+
+    def embed_query(self, text: str) -> list[float]:
+        with self._lock:
+            return self._embedder.embed_query(text)
+
+    def embed_passages(self, texts: Any) -> list[list[float]]:
+        with self._lock:
+            return self._embedder.embed_passages(texts)
+
+
 class OutOfBudget(Exception):
     """A model call the run's limits do not allow."""
 
