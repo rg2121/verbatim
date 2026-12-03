@@ -84,15 +84,17 @@ def run(request: str | None, deps: Deps | ReportDeps | GapsDeps, *, saver: Any =
     failed node's included (I5). While it runs, this process holds it, and a run
     another process holds is refused (runtime.RunInProgress); each of its
     checkpoints names the session that wrote it, so its time is counted session
-    by session. A report's sections run `workers` at a time, and gaps one at a
-    time, as v1 falsifies them, on one model client."""
+    by session. A report's sections run `workers` at a time; a gaps run tries its
+    gaps one at a time, each a step of its own (gaps_graph)."""
     report, gapping = isinstance(deps, ReportDeps), isinstance(deps, GapsDeps)
     turns = deps.max_turns if isinstance(deps, Deps) else MAX_LEAD_TURNS
     config: dict[str, Any] = {"configurable": {"thread_id": thread_id},
                               "recursion_limit": max(RECURSION_LIMIT, SUPERSTEPS_PER_TURN * turns),
                               "metadata": {SESSION: time.time()}}
-    if report or gapping:
-        config["max_concurrency"] = deps.workers if isinstance(deps, ReportDeps) else 1
+    if isinstance(deps, ReportDeps):
+        config["max_concurrency"] = deps.workers
+    elif isinstance(deps, GapsDeps):  # LangGraph counts every step: each gap's, the Prospector's, the end, the input
+        config["recursion_limit"] = max(config["recursion_limit"], max(deps.limit, len(deps.claims)) + 3)
     with holding(saver, thread_id) if saver is not None else nullcontext():
         options: dict[str, Any] = {}
         used = 0.0
@@ -202,7 +204,7 @@ class StoppedRun:
 
     thread: str
     saved: datetime  # when its latest checkpoint was written
-    question: str  # or, for a report, its topic
+    question: str  # or, for a report or a gaps run, its topic
     calls: int  # the model calls it has spent, those of an agent or section stopped inside its node included
     running: bool  # another process is running it now
     settings: dict[str, Any]

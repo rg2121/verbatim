@@ -351,7 +351,7 @@ def build_parser() -> argparse.ArgumentParser:
         "gaps",
         help="Propose what a topic's literature is missing, then try to disprove it",
     )
-    gaps_parser.add_argument("topic", help="The area to look for gaps in")
+    gaps_parser.add_argument("topic", nargs="?", help="The area to look for gaps in; left out with --resume")
     gaps_parser.add_argument("--state", type=Path, default=config.STATE_PATH)
     gaps_parser.add_argument("--model", default=config.EMBEDDING_MODEL)
     gaps_parser.add_argument("--llm", help="Generation model")
@@ -364,6 +364,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Hide these papers, in every version, from every agent, to "
              "plant a gap whose answer is known. Nothing is deleted",
     )
+    gaps_parser.add_argument(
+        "--resume", nargs="?", const=LATEST_RUN, metavar="RUN",
+        help="Go on with a gaps run that was stopped short: its id, or the latest when left out",
+    )
+    gaps_parser.add_argument("--stopped", action="store_true",
+                             help="List the gaps runs stopped short, which --resume goes on with")
+    gaps_parser.add_argument("--discard", nargs="+", metavar="RUN",
+                             help="Delete stopped gaps runs, by id, with everything saved for them")
 
     team_parser = subparsers.add_parser(
         "team",
@@ -1149,7 +1157,7 @@ def run() -> None:
         return
 
     if args.command == "gaps":
-        _gaps(args)
+        _gaps(args, parser)
         return
 
     if args.command == "distill":
@@ -1977,51 +1985,120 @@ def _team_run(args: argparse.Namespace) -> None:
         _go(corpus, saver, held, uuid4().hex[:12], args.question, team_settings(args), resumed=False)
 
 
+# gaps' settings, as report's: how a gaps run was asked, kept with its checkpoints,
+# the papers it hides among them, with the corpus it read ("state").
 GAPS_SETTINGS = ("limit", "queries", "hide", "model", "llm")
+GAPS_ONLY = {"--resume": ("--resume goes on with a stopped gaps run's own topic",
+                          "a resumed gaps run keeps the settings it was asked with"),
+             "--stopped": ("--stopped lists the stopped gaps runs", "it only lists the stopped gaps runs"),
+             "--discard": ("--discard removes stopped gaps runs", "it only deletes stopped gaps runs")}
 
 
 def gaps_settings(args: argparse.Namespace) -> dict[str, Any]:
-    """How a gaps run was asked, as plain values: gaps' settings, and the corpus it reads."""
+    """How a gaps run was asked, as plain values kept with its checkpoints: gaps'
+    settings, and the corpus it reads, on which alone it can be resumed."""
     return {name: getattr(args, name) for name in GAPS_SETTINGS} | {"state": str(args.state.resolve())}
 
 
-def _gaps(args: argparse.Namespace) -> None:
-    """Propose a topic's gaps and try to refute each, through v2's gaps graph: v1's
-    Prospector and Falsifiers, the verdicts by code (I6), and a hidden paper out of
-    every agent's reach (I11). Shown as v1 shows them, led by the run's mark when it
-    is not complete (I2), then which agents worked and what it cost (I5)."""
+def _gaps(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Propose a topic's gaps and try to refute each through v2's gaps graph, go on
+    with a gaps run stopped short, or list or delete those stopped short."""
+    from contextlib import ExitStack
+    from uuid import uuid4
+
+    from verbatim.agents import runner
+    from verbatim.agents.runtime import checkpoints
+
+    named = [flag for flag, given in (("--resume", args.resume is not None), ("--stopped", args.stopped),
+                                      ("--discard", args.discard is not None)) if given]
+    if len(named) > 1:
+        raise SystemExit("error: name one of --resume, --stopped and --discard")
+    if named:
+        mode = named[0]
+        no_topic, no_flags = GAPS_ONLY[mode]
+        if args.topic is not None:
+            raise SystemExit(f"error: {no_topic}; drop the topic.")
+        parsed, defaults = vars(args), vars(parser.parse_args(["gaps"]))
+        _refuse_ignored(mode, no_flags, {f"--{name}": parsed[name] != defaults[name] for name in GAPS_SETTINGS})
+    elif args.topic is None:
+        raise SystemExit("error: gaps needs a topic, or --resume to go on with a stopped gaps run.")
+    if args.stopped:
+        _list_stopped(args.state, "gaps")
+        return
+    if args.discard:
+        _discard_stopped(args.discard)
+        return
+    with (CorpusStore(args.state) as corpus, checkpoints(config.CHECKPOINTS_PATH) as saver,
+          ExitStack() as held):
+        if args.resume is not None:
+            thread = runner.latest_thread(saver, "gaps") if args.resume == LATEST_RUN else args.resume
+            saved = runner.saved_settings(saver, thread, "gaps") if thread else None
+            if saved is None:
+                raise SystemExit("error: no stopped gaps run to resume" if thread is None
+                                 else f"error: no stopped gaps run {thread}")
+            topic, settings = saved
+            if settings["state"] != str(args.state.resolve()):
+                raise SystemExit(f"error: this gaps run read {settings['state']}: resume it with "
+                                 f"--state {settings['state']}")
+        else:
+            thread, topic, settings = uuid4().hex[:12], args.topic, gaps_settings(args)
+        _find_gaps(corpus, saver, held, thread, topic, settings, resumed=args.resume is not None)
+
+
+def _find_gaps(corpus: CorpusStore, saver: Any, held: Any, thread: str, topic: str, settings: dict[str, Any], *,
+               resumed: bool) -> None:
+    """Find a topic's gaps as asked with `settings` on `thread`, or go on with them,
+    and show them: held before anything is recorded, so a run going on elsewhere is
+    refused, not failed; recorded in the runs table as `gaps`. v1's Prospector and
+    Falsifiers, the verdicts by code (I6), and the papers it was asked to hide out of
+    every agent's reach in every session (I11). Shown as v1 shows them, led by the
+    run's mark when it is not complete (I2), then which agents worked and what it
+    cost (I5)."""
     from verbatim.agents import gaps_graph, runner
+    from verbatim.agents.runtime import RunInProgress, holding
     from verbatim.agents.scoped import ScopedCorpus
     from verbatim.gaps import REFUTED, STANDS, Effort, Finding, Gap, render
 
-    with CorpusStore(args.state) as corpus:
+    try:
+        held.enter_context(holding(saver, thread))
+    except RunInProgress as error:
+        raise SystemExit(f"error: {error}") from None
+    try:
+        scope = ScopedCorpus(corpus, settings["hide"])
+    except ValueError as error:  # v1 hid a paper the corpus does not hold, which hid nothing
+        raise SystemExit(f"error: {error}") from None
+    if resumed:
+        print(f"going on with gaps run {thread}: {topic}", file=sys.stderr)
+    deps = gaps_graph.gaps_deps(settings, scope, FastEmbedEmbedder(model_name=settings["model"]),
+                                RoleCompletion(settings["llm"]))
+    with record_run(corpus, "gaps", topic=topic, limit=settings["limit"], llm=settings["llm"], thread=thread,
+                    resumed=resumed) as recorded:
         try:
-            scope = ScopedCorpus(corpus, args.hide)
-        except ValueError as error:  # v1 hid a paper the corpus does not hold, which hid nothing
-            raise SystemExit(f"error: {error}") from None
-        deps = gaps_graph.gaps_deps(gaps_settings(args), scope, FastEmbedEmbedder(model_name=args.model),
-                                    RoleCompletion(args.llm))
-        with record_run(corpus, "gaps", topic=args.topic, limit=args.limit, llm=args.llm) as recorded:
-            outcome = runner.run(args.topic, deps)
-            found, rejected = outcome.state.get("findings", []), outcome.state.get("rejected", [])
-            recorded.record(status=outcome.status, proposed=len(found),
-                            refuted=sum(item.verdict == REFUTED for item in found),
-                            stood=sum(item.verdict == STANDS for item in found), unfalsifiable=len(rejected),
-                            calls=outcome.cost.calls)
-            if mark := marking(outcome.status):
-                print(f"[{mark}] {outcome.reason}".rstrip())
-            if outcome.status != ERROR:
-                print(f"{args.topic}\n")
-                print(render([Finding(gap=Gap(topic=args.topic, claim=item.claim), verdict=item.verdict,
-                                      effort=Effort(item.queries, item.papers, item.passages),
-                                      citation=item.citation, reason=item.reason) for item in found], rejected))
-                if args.hide:
-                    print(f"\n  {len(args.hide)} paper(s) were hidden from every agent."
-                          "\n  A gap that stands here is only absent from what they could reach.")
-            print(f"\n  the team: {_team_line(outcome)}")
-            print(f"  {_spent_footer(outcome.cost)}")
-            if outcome.error is not None:
-                raise outcome.error
+            outcome = runner.run(topic, deps, saver=saver, thread_id=thread, settings=settings, resume=resumed)
+        except KeyboardInterrupt:
+            print(f"\nstopped: go on with `verbatim gaps --resume {thread}`", file=sys.stderr)
+            raise SystemExit(130) from None
+        found, rejected = outcome.state.get("findings", []), outcome.state.get("rejected", [])
+        recorded.record(status=outcome.status, proposed=len(found),
+                        refuted=sum(item.verdict == REFUTED for item in found),
+                        stood=sum(item.verdict == STANDS for item in found), unfalsifiable=len(rejected),
+                        calls=outcome.cost.calls)
+        if mark := marking(outcome.status):
+            print(f"[{mark}] {outcome.reason}".rstrip())
+        if outcome.status != ERROR:
+            print(f"{topic}\n")
+            print(render([Finding(gap=Gap(topic=topic, claim=item.claim), verdict=item.verdict,
+                                  effort=Effort(item.queries, item.papers, item.passages),
+                                  citation=item.citation, reason=item.reason) for item in found], rejected))
+            if settings["hide"]:
+                print(f"\n  {len(settings['hide'])} paper(s) were hidden from every agent."
+                      "\n  A gap that stands here is only absent from what they could reach.")
+        print(f"\n  the team: {_team_line(outcome)}")
+        print(f"  {_spent_footer(outcome.cost)}")
+        if outcome.error is not None:
+            # As v1 failed: recorded as a failure, and the command exits with it.
+            print(f"  the run is saved: go on with `verbatim gaps --resume {thread}`", file=sys.stderr)
+            raise outcome.error
 
 
 # report's settings, as ask's: how a report was asked, kept with its checkpoints,
@@ -2168,7 +2245,7 @@ def _list_stopped(state: Path, kind: str = "ask") -> None:
     from verbatim.agents import runner
     from verbatim.agents.runtime import checkpoints
 
-    noun = "report" if kind == "report" else "run"
+    noun = {"report": "report", "gaps": "gaps run"}.get(kind, "run")
     with checkpoints(config.CHECKPOINTS_PATH) as saver:
         found = runner.stopped(saver, kind)
     if not found:

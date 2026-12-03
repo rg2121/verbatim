@@ -20,8 +20,10 @@ from test_ask_graph import Embedder, Model, cite
 from test_cli_ask import DECLINED
 from verbatim.agents import gaps_graph, runner
 from verbatim.agents.contract import BUDGET_EXHAUSTED, COMPLETE, legal_verdicts
+from verbatim.agents.ask_graph import RECURSION_LIMIT
 from verbatim.agents.gaps_graph import GapsDeps
 from verbatim.agents.runner import run
+from verbatim.agents.runtime import checkpoints, lost_steps
 from verbatim.agents.scoped import ScopedCorpus
 from verbatim.agents.state import spent
 from verbatim.answers import FormatError
@@ -38,6 +40,8 @@ VAGUE = "more work is needed on flux"
 QUOTE = "Magnetic flux in the alpha ring was measured at four kelvin"
 # Three queries reaching all nine papers: the effort floor a standing gap needs.
 QUERIES = "QUERY: alpha beta gamma delta\nQUERY: epsilon zeta eta theta\nQUERY: iota\n"
+OTHER = "no paper measures flux in rings made of graphene sheets"
+TWO = f"GAP: {CLAIM}\nGAP: {OTHER}\n"  # the Prospector's reply naming two gaps
 
 
 @pytest.fixture
@@ -55,10 +59,11 @@ def refutes(store) -> dict:
     return cite(f"{QUOTE} [1].", (1, chunk_of(store, FIRST), QUOTE))
 
 
-def gaps(store, model: Model, *, claims: tuple[str, ...] = (), hidden=(), budget: Budget | None = None, **options):
+def gaps(store, model: Model, *, claims: tuple[str, ...] = (), hidden=(), budget: Budget | None = None,
+         saver: Any = None, thread_id: str = "gaps", resume: bool = False, **options):
     deps = GapsDeps(scope=ScopedCorpus(store, hidden), embedder=Embedder(), model=model, claims=claims,
                     budget=budget or Budget(), **options)
-    return run(TOPIC, deps)
+    return run(None if resume else TOPIC, deps, saver=saver, thread_id=thread_id, resume=resume)
 
 
 def findings(outcome) -> list[tuple[str, str]]:
@@ -168,6 +173,15 @@ def test_a_falsifier_out_of_calls_leaves_its_gap_unproven_and_the_run_incomplete
     assert (outcome.status, outcome.state.get("findings", [])) == (BUDGET_EXHAUSTED, [])
 
 
+def test_a_run_tries_every_gap_however_many_and_past_langgraphs_own_step_limit(store) -> None:
+    # Each gap is tried in a step of its own: more gaps than LangGraph's step limit allows must still
+    # all be tried. One call each, their queries, so no draft: each gap is left unproven.
+    claims = tuple(f"no paper measures flux in ring number {number}" for number in range(RECURSION_LIMIT))
+    outcome = gaps(store, Model(*["QUERY: alpha\n"] * RECURSION_LIMIT), claims=claims,
+                   budget=Budget(max_calls=RECURSION_LIMIT))
+    assert outcome.status == BUDGET_EXHAUSTED and len(outcome.state["findings"]) == RECURSION_LIMIT
+
+
 def test_with_nothing_found_on_the_topic_no_gap_is_proposed(store) -> None:
     deps = GapsDeps(scope=ScopedCorpus(store), embedder=Embedder(), model=Model())
     outcome = run("quantum chromodynamics lattice", deps)
@@ -175,13 +189,84 @@ def test_with_nothing_found_on_the_topic_no_gap_is_proposed(store) -> None:
 
 
 def test_a_gaps_run_kept_in_checkpoints_is_told_apart_from_a_report(store, tmp_path: Path) -> None:
-    from verbatim.agents.runtime import checkpoints
-
     with checkpoints(tmp_path / "checkpoints.db") as saver:
         with pytest.raises(KeyboardInterrupt):
             run(TOPIC, GapsDeps(scope=ScopedCorpus(store), embedder=Embedder(), model=Model(KeyboardInterrupt())),
                 saver=saver, thread_id="g")
         assert runner.kind_of(saver, "g") == "gaps" and runner.stopped(saver, "report") == []
+
+
+# -- stopping and going on: the findings made are kept, and the budget is the run's (I5) -----
+
+
+def test_a_run_stopped_inside_a_falsifier_keeps_the_findings_made_and_goes_on_with_the_rest(
+        store, tmp_path: Path) -> None:
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        with pytest.raises(KeyboardInterrupt):  # Ctrl-C in the second Falsifier's writer call
+            gaps(store, Model(TWO, QUERIES, DECLINED, QUERIES, KeyboardInterrupt()), saver=saver, thread_id="g")
+        # Its two calls, in a node that never finished, reached no checkpoint: kept for going on.
+        assert [step.name for step in lost_steps(saver, "g")] == ["falsifier", "writer"]
+        again = Model(QUERIES, refutes(store))
+        outcome = gaps(store, again, saver=saver, thread_id="g", resume=True)
+    # Neither the Prospector nor the first Falsifier runs again; the second starts over.
+    assert [kind for kind, _, _ in again.calls] == ["text", "complete"]
+    assert outcome.status == COMPLETE and findings(outcome) == [(CLAIM, STANDS), (OTHER, REFUTED)]
+    assert [step.name for step in outcome.ledger] == ["prospector", "falsifier", "writer", "falsifier", "writer"]
+    # Every call made, once: the five the run's state holds, and the two Ctrl-C cut short.
+    assert [step.name for step in outcome.lost] == ["falsifier", "writer"]
+    assert spent([*outcome.ledger, *outcome.lost]).calls == 7
+
+
+def test_each_finding_is_saved_when_its_falsifier_ends_so_a_kill_loses_only_the_gap_being_tested(
+        store, tmp_path: Path) -> None:
+    # A kill runs no handler: what survives it is what the checkpoint file holds when it comes.
+    path, seen = tmp_path / "checkpoints.db", []
+
+    class Watched(Model):
+        """At each writer's call, reads the file as the next process would, through a connection of its own."""
+
+        def complete(self, system: str, user: str, schema: dict) -> Any:
+            with checkpoints(path) as other:
+                values = gaps_graph.build_gaps(other).get_state({"configurable": {"thread_id": "g"}}).values
+            seen.append([(item.claim, item.verdict) for item in values.get("findings", [])])
+            return super().complete(system, user, schema)
+
+    with checkpoints(path) as saver:
+        outcome = gaps(store, Watched(TWO, QUERIES, DECLINED, QUERIES, DECLINED), saver=saver, thread_id="g")
+    assert outcome.status == COMPLETE
+    # While the second gap was being tested, the first's finding was on disk already.
+    assert seen == [[], [(CLAIM, STANDS)]]
+
+
+def test_a_falsifier_that_goes_on_has_only_what_is_left_of_its_share(store, tmp_path: Path) -> None:
+    # 5 calls: the Prospector's, then 2 for each Falsifier. The second spent its 2 before Ctrl-C stopped
+    # it, so going on it has none: its gap is left untested, not tested on calls the run has not got.
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        with pytest.raises(KeyboardInterrupt):
+            gaps(store, Model(TWO, QUERIES, DECLINED, QUERIES, KeyboardInterrupt()), budget=Budget(max_calls=5),
+                 saver=saver, thread_id="g")
+        again = Model(QUERIES, refutes(store))
+        outcome = gaps(store, again, budget=Budget(max_calls=5), saver=saver, thread_id="g", resume=True)
+    assert again.calls == []
+    assert [(item.verdict, item.status) for item in outcome.state["findings"]] == [
+        (STANDS, COMPLETE), (UNPROVEN, BUDGET_EXHAUSTED)]
+    assert outcome.status == BUDGET_EXHAUSTED and spent([*outcome.ledger, *outcome.lost]).calls == 5
+
+
+def test_a_run_stopped_before_its_gaps_were_named_shares_out_what_the_budget_has_left(
+        store, tmp_path: Path) -> None:
+    # Ctrl-C in the Prospector's call, which counts: going on, 4 of the 5 calls are left; the
+    # Prospector takes 1 of them, and the 3 left are shared 2 and 1, too few for the second draft.
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        with pytest.raises(KeyboardInterrupt):
+            gaps(store, Model(KeyboardInterrupt()), budget=Budget(max_calls=5), saver=saver, thread_id="g")
+        again = Model(TWO, QUERIES, DECLINED, QUERIES)
+        outcome = gaps(store, again, budget=Budget(max_calls=5), saver=saver, thread_id="g", resume=True)
+    assert [kind for kind, _, _ in again.calls] == ["text", "text", "complete", "text"]
+    assert [(item.verdict, item.status) for item in outcome.state["findings"]] == [
+        (STANDS, COMPLETE), (UNPROVEN, BUDGET_EXHAUSTED)]
+    assert [step.name for step in outcome.lost] == ["prospector"]
+    assert spent([*outcome.ledger, *outcome.lost]).calls == 5
 
 
 def options_reach(store, **given: Any) -> GapsDeps:
