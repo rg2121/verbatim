@@ -276,7 +276,8 @@ def test_ask_prints_what_the_answer_rests_on_and_what_it_rejected(corpus: Path, 
     assert "  Answered from 2 passages in 2 papers." in printed
     assert "  Those passages are about: Machine translation results" in printed
     assert "  ! these passages are about: Machine translation results" in printed
-    assert "! rejected citation (quoted text does not appear in the cited passage): 'Dropout of 0.2 was applied'" in printed
+    assert ("! rejected citation (quoted text does not appear in the cited passage): "
+            "'Dropout of 0.2 was applied'") in printed
 
 
 def test_what_an_answer_rests_on_is_the_returned_attempts_passages(corpus: Path, monkeypatch, capsys) -> None:

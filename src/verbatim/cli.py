@@ -15,7 +15,7 @@ from typing import Any
 
 from verbatim import config
 from verbatim.agents.contract import ABSTAINED, ERROR, marking
-from verbatim.agents.state import Step, spent
+from verbatim.agents.state import Step
 from verbatim.answers import (
     Answer,
     OllamaCompletion,
@@ -168,7 +168,8 @@ def build_parser() -> argparse.ArgumentParser:
     fetch_parser.add_argument("--max-results", type=int, default=10, help="Number of papers to fetch")
     fetch_parser.add_argument("--output", type=Path, default=config.PAPERS_SNAPSHOT_PATH)
 
-    sync_parser = subparsers.add_parser("sync", help="Fetch metadata and upsert it into the cumulative corpus catalogue")
+    sync_parser = subparsers.add_parser(
+        "sync", help="Fetch metadata and upsert it into the cumulative corpus catalogue")
     sync_parser.add_argument("--category", nargs="+", help="One or more arXiv categories, newest first")
     sync_parser.add_argument(
         "--subject", nargs="+", choices=SUBJECTS,
@@ -179,7 +180,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--since", help="With --subject: the first-submission date, YYYY-MM-DD; needed "
                         "the first time, after which a sync resumes where it stopped",
     )
-    sync_parser.add_argument("--limit", type=int, help=f"Papers to ingest per category this run (default {config.SYNC_LIMIT})")
+    sync_parser.add_argument("--limit", type=int,
+                             help=f"Papers to ingest per category this run (default {config.SYNC_LIMIT})")
     sync_parser.add_argument("--page-size", type=int, help=f"Papers per API request (default {config.SYNC_PAGE_SIZE})")
     sync_parser.add_argument("--delay", type=float, default=config.SYNC_DELAY, help="Seconds between requests")
     sync_parser.add_argument("--full", action="store_true", help="Ignore the watermark and re-walk the category")
@@ -395,7 +397,8 @@ def build_parser() -> argparse.ArgumentParser:
     licenses_parser.add_argument("--state", type=Path, default=config.STATE_PATH)
     licenses_parser.add_argument("--limit", type=int, default=50, help="Papers to look up this run")
     licenses_parser.add_argument(
-        "--delay", type=float, default=config.LICENSE_LOOKUP_DELAY, help="Seconds between requests; arXiv asks for a pause"
+        "--delay", type=float, default=config.LICENSE_LOOKUP_DELAY,
+        help="Seconds between requests; arXiv asks for a pause"
     )
 
     html_parser = subparsers.add_parser(
@@ -791,7 +794,8 @@ def run() -> None:
                 "--full": args.full, "--limit": args.limit is not None,
                 "--page-size": args.page_size is not None,
             })
-            with CorpusStore(args.state) as corpus, record_run(corpus, "sync", subjects=subjects, since=args.since) as run:
+            with (CorpusStore(args.state) as corpus,
+                  record_run(corpus, "sync", subjects=subjects, since=args.since) as run):
                 kept = 0
                 for position, subject in enumerate(subjects):
                     if position:
@@ -813,7 +817,8 @@ def run() -> None:
         _refuse_ignored("--category", "a category sync stops at its own watermark", {
             "--since": args.since is not None,
         })
-        with CorpusStore(args.state) as corpus, record_run(corpus, "sync", limit=args.limit, categories=args.category, full=args.full) as run:
+        with (CorpusStore(args.state) as corpus,
+              record_run(corpus, "sync", limit=args.limit, categories=args.category, full=args.full) as run):
             for position, category in enumerate(args.category):
                 if position:
                     time.sleep(args.delay)
@@ -844,7 +849,8 @@ def run() -> None:
             )
             downloads = _merge_downloads(existing_downloads, report.downloaded)
         else:
-            with CorpusStore(args.state) as corpus, record_run(corpus, "download", limit=args.limit, license_classes=args.license_classes) as run:
+            with (CorpusStore(args.state) as corpus,
+                  record_run(corpus, "download", limit=args.limit, license_classes=args.license_classes) as run):
                 papers = corpus.pending_downloads(
                     args.limit,
                     require_license=args.require_license,
@@ -922,7 +928,8 @@ def run() -> None:
         cases = load_key(args.cases)
         embedder = FastEmbedEmbedder(model_name=args.model)
         named = ",".join(str(path) for path in args.cases)
-        with CorpusStore(args.state) as corpus, record_run(corpus, "eval", cases=named, model=args.model, limit=args.limit) as run:
+        with (CorpusStore(args.state) as corpus,
+              record_run(corpus, "eval", cases=named, model=args.model, limit=args.limit) as run):
             expanding = args.rewrites or args.hyde or args.decompose
             reranker = shared_reranker(args.rerank) if args.rerank else default_reranker()
             options = dict(
@@ -1312,7 +1319,8 @@ def run() -> None:
 
     if args.command == "index":
         embedder = FastEmbedEmbedder(model_name=args.model)
-        with CorpusStore(args.state) as corpus, record_run(corpus, "index", model=args.model, rebuild=args.rebuild) as run:
+        with (CorpusStore(args.state) as corpus,
+              record_run(corpus, "index", model=args.model, rebuild=args.rebuild) as run):
             model = embedder.model
             index = SqliteVecIndex(corpus.connection, model.dimensions)
             papers = SqlitePaperIndex(corpus.connection, model.dimensions)
@@ -1597,7 +1605,8 @@ def run() -> None:
         )
 
     if args.command == "grow":
-        with CorpusStore(args.state) as corpus, record_run(corpus, "grow", limit=args.limit, min_citations=args.min_citations) as run:
+        with (CorpusStore(args.state) as corpus,
+              record_run(corpus, "grow", limit=args.limit, min_citations=args.min_citations) as run):
             wanted = [
                 (cited, citations)
                 for cited, citations in corpus.most_cited_absent_papers(limit=args.limit)
@@ -1636,7 +1645,8 @@ def run() -> None:
         embedder = FastEmbedEmbedder(
             model_name=args.model, with_context=args.with_context
         )
-        with CorpusStore(args.state) as corpus, record_run(corpus, "embed", model=args.model, batch_size=args.batch_size, limit=args.limit) as run:
+        with (CorpusStore(args.state) as corpus,
+              record_run(corpus, "embed", model=args.model, batch_size=args.batch_size, limit=args.limit) as run):
             embedded = embed_pending(
                 corpus,
                 embedder,
@@ -1725,7 +1735,8 @@ def run() -> None:
             print(f"Saved {len(chunks)} page-aware chunks to {args.output}")
         else:
             fingerprint = chunker_fingerprint(args.chunk_size, args.overlap)
-            with CorpusStore(args.state) as corpus, record_run(corpus, "chunk", limit=args.limit, batch_size=args.batch_size) as run:
+            with (CorpusStore(args.state) as corpus,
+                  record_run(corpus, "chunk", limit=args.limit, batch_size=args.batch_size) as run):
                 # HTML first: a paper with a rendering is never chunked from its PDF.
                 html_pending = corpus.html_sources_pending_chunking(
                     fingerprint, limit=args.limit

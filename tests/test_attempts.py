@@ -315,7 +315,8 @@ def test_the_verifier_reads_every_fact_in_the_drafts_own_numbering(passages) -> 
         (3, second, "Dropout of 0.1 was applied to the output of each sub-layer"))
     checked = check(1, brief(matches), written, matches, papers)
     view = attempts.verifier_view(checked.draft, checked.records, passage_texts(matches))
-    assert '"Convolutions outperform attention on every benchmark studied" shares few words with the passage cited as [2]' in view
+    assert ('"Convolutions outperform attention on every benchmark studied" shares few words with the passage '
+            'cited as [2]') in view
     assert 'The quotation "Dropout of 0.1 was applied" is quoted from [3], not [2]' in view
 
 

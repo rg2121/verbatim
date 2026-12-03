@@ -39,11 +39,27 @@ langgraph = [
 [dependency-groups]
 dev = [
   "pytest>=8.0",
+  "ruff>=0.14,<0.15",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+# Frozen with the evaluation at M0 (evals/v2_arms.py's header): never edited, so never linted.
+extend-exclude = ["evals/arm_records.py", "evals/score_arms.py", "evals/v1_arms.py"]
+
+[tool.ruff.lint]
+extend-select = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# A test module imports another's pytest fixtures by name, which reads as an unused import redefined.
+"tests/*" = ["F811"]
+# Experiment scripts: the rules that find bugs, not those of style.
+"evals/*" = ["E501", "E731", "E741"]
 
 [build-system]
 requires = ["uv_build>=0.7.0,<0.8.0"]

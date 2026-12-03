@@ -561,7 +561,8 @@ class CorpusStore:
                 """
                 INSERT INTO chunks (
                     chunk_id, arxiv_id, source_sha256, source_url, license_url, page_number,
-                    chunk_index, char_start, char_end, text, chunker_version, kind, section_path, source_kind, created_at
+                    chunk_index, char_start, char_end, text, chunker_version, kind, section_path, source_kind,
+                    created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [

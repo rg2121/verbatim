@@ -49,7 +49,7 @@ Rules:
 
 Write one per line, in this exact form, and nothing else:
 
-TASK: <objective>"""
+TASK: <objective>"""  # noqa: E501 (a prompt: its line breaks are what the model reads)
 
 TASK_LINE = re.compile(r"^\s*TASK:\s*(.+?)\s*$", re.MULTILINE)
 
@@ -64,7 +64,7 @@ Rules:
 
 Write one per line, in this exact form, and nothing else:
 
-QUERY: <query>"""
+QUERY: <query>"""  # noqa: E501 (a prompt: its line breaks are what the model reads)
 
 QUERY_LINE = re.compile(r"^\s*QUERY:\s*(.+?)\s*$", re.MULTILINE)
 

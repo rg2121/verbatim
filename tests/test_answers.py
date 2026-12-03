@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -550,7 +551,7 @@ def test_the_model_client_retries_a_transient_failure_but_not_a_refusal() -> Non
         class Response:
             def __enter__(self): return self
             def __exit__(self, *_): return False
-            def read(self): import json; return json.dumps(outcome).encode()
+            def read(self): return json.dumps(outcome).encode()
 
         return Response()
 

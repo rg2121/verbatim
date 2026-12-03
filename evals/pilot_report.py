@@ -119,7 +119,7 @@ def dev_section(folder: Path, earlier: Path | None, passages: Passages, sets: di
     print("\n== 4. DEV CASES THAT MOVED (v2 against v1, by the scorer's check)")
     before = {}
     if earlier and (earlier / "dev.v2.jsonl").exists():
-        e1, e2 = load_records(earlier / "dev.v1.jsonl", V1), load_records(earlier / "dev.v2.jsonl", V2)
+        e2 = load_records(earlier / "dev.v2.jsonl", V2)
         before = {case: checked(r, passages).grounding for (_, case), r in e2.items()}
     questions = {case_id(r): r["question"] for r in rows}
     for case, s in scored.items():

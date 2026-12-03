@@ -223,7 +223,7 @@ def test_a_decision_written_twice_or_beside_empty_lines_is_read_once() -> None:
     # Live: the Lead wrote NEXT: writer, an empty PASSAGES:, an empty INSPECT:, and
     # NEXT: writer again; that was refused as three decisions.
     assert parse_lead("NEXT: writer\nPASSAGES: \nINSPECT: \nNEXT: writer") == Next(steps=("writer",))
-    assert parse_lead(f"FINAL: 1\nINSPECT:\n- FINAL: 1") == Final(1)
+    assert parse_lead("FINAL: 1\nINSPECT:\n- FINAL: 1") == Final(1)
     # Of two different decisions the first is read (the fourth dev pilot).
     assert parse_lead(f"NEXT: verifier\nINSPECT: {ID1}\nNEXT: writer") == Next(steps=("verifier",))
     # An empty decision line alone still says what it needs.

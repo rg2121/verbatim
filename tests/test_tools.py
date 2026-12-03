@@ -477,7 +477,7 @@ def test_one_changed_word_fails_and_the_real_words_are_offered(tmp_path: Path) -
     assert verify_quote(verdict["did_you_mean"], chunk.text) is None
 
 
-@pytest.mark.parametrize("quote", [f'"{SENTENCE}"', f"  Magnetic   flux\nthreads the ring.  ", SENTENCE[:-1]])
+@pytest.mark.parametrize("quote", [f'"{SENTENCE}"', "  Magnetic   flux\nthreads the ring.  ", SENTENCE[:-1]])
 def test_a_client_is_forgiven_what_ask_is_forgiven(tmp_path: Path, quote: str) -> None:
     """Quote marks, whitespace and trailing punctuation: the same check, no looser and no tighter."""
     with corpus_with_dates(tmp_path) as corpus:

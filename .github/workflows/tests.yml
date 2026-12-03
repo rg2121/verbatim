@@ -14,6 +14,10 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+      - name: Lint
+        # Unused and missing names, and lines past 120 columns; the frozen
+        # evaluation files are left as pinned (pyproject.toml, [tool.ruff]).
+        run: uv run --frozen ruff check .
       - name: Run the test suite
         # The suite is deliberately offline: every network and model call is
         # behind an injectable seam, so CI needs no arXiv, no Ollama and no

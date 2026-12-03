@@ -1227,4 +1227,4 @@ loadStats();
 </script>
 </body>
 </html>
-"""
+"""  # noqa: E501 (the page as served)

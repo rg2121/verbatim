@@ -41,7 +41,7 @@ Rules:
 
 Reply with exactly one line, and nothing else:
 
-Q: <question>"""
+Q: <question>"""  # noqa: E501 (a prompt: its line breaks are what the model reads)
 
 QUESTION_LINE = re.compile(r"^\s*Q:\s*(.+?)\s*$", re.MULTILINE)
 WORD = re.compile(r"[a-z0-9]+")

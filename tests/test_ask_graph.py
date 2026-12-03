@@ -1518,7 +1518,8 @@ def test_what_each_research_step_found_is_counted_from_the_board() -> None:
     def way(agent: str, task: str) -> Found:
         return Found(round=1, task=task, query="q", rank=1, agent=agent)
 
-    board = [Evidence("a", "p1", (way("opening", ""), way("researcher", "x"))), Evidence("b", "p1", (way("researcher", "x"),)),
+    board = [Evidence("a", "p1", (way("opening", ""), way("researcher", "x"))),
+             Evidence("b", "p1", (way("researcher", "x"),)),
              Evidence("c", "p2", (way("skeptic", "y"),)), Evidence("d", "p2", (way("skeptic", "x"),))]
     notes = [Note(("1",), "researcher", "found two", task="x"), Note(("2",), "skeptic", "found one", task="y"),
              Note(("3",), "researcher", "found nothing", task="z"), Note(("4",), "researcher", "again", task="x"),
