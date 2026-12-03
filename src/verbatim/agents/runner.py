@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
+import itertools
 import time
 from typing import Any
 
@@ -162,6 +163,23 @@ def _steps_in(snapshot: StateSnapshot) -> list[Step]:
         if isinstance(task.state, StateSnapshot):
             steps.update((step.key, step) for step in _steps_in(task.state))
     return [steps[key] for key in sorted(steps)]
+
+
+def team_line(outcome: Outcome) -> str:
+    """Which agents made a run's calls, in order, a run of calls by one agent once,
+    and how many more its stopped sessions made in nodes that never finished
+    (Outcome.lost): what every front end shows as the team."""
+    names = [step.name for step in outcome.ledger if step.kind == "model"]
+    runs = [(name, len(list(group))) for name, group in itertools.groupby(names)]
+    team = ", ".join(name if count == 1 else f"{name} ({count} calls)" for name, count in runs) or "no model call"
+    lost = len(outcome.lost)
+    return team + (f"; {lost} more call{'s' if lost != 1 else ''} made in a session that stopped" if lost else "")
+
+
+def spent_line(cost: Cost) -> str:
+    """What a run cost, from its ledger, as v1's clients' counters printed it."""
+    return (f"{cost.calls} model call{'s' if cost.calls != 1 else ''}, {cost.tokens_in:,} tokens in, "
+            f"{cost.tokens_out:,} out, {cost.seconds:.1f}s in the model")
 
 
 REQUESTS = {"ask": "question", "report": "topic", "gaps": "topic"}  # what each kind of run is asked, by its key

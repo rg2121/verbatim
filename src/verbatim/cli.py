@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Sequence
 import hashlib
-import itertools
 import json
 from pathlib import Path
 import sqlite3
@@ -15,7 +14,6 @@ from typing import Any
 
 from verbatim import config
 from verbatim.agents.contract import ABSTAINED, ERROR, marking
-from verbatim.agents.state import Step
 from verbatim.answers import (
     Answer,
     OllamaCompletion,
@@ -36,7 +34,6 @@ from verbatim.chunking import (
     normalize_page_text,
 )
 from verbatim.citations import render_bibliography, render_locator
-from verbatim.contracts import Cost
 from verbatim.corpus import ChunkMatch, CorpusStore, PaperFilter
 from verbatim.downloads import DownloadedPaper, DownloadReport, download_papers
 from verbatim.embedding import FastEmbedEmbedder, embed_pending, embed_pending_papers
@@ -2093,8 +2090,8 @@ def _find_gaps(corpus: CorpusStore, saver: Any, held: Any, thread: str, topic: s
             if settings["hide"]:
                 print(f"\n  {len(settings['hide'])} paper(s) were hidden from every agent."
                       "\n  A gap that stands here is only absent from what they could reach.")
-        print(f"\n  the team: {_team_line(outcome)}")
-        print(f"  {_spent_footer(outcome.cost)}")
+        print(f"\n  the team: {runner.team_line(outcome)}")
+        print(f"  {runner.spent_line(outcome.cost)}")
         if outcome.error is not None:
             # As v1 failed: recorded as a failure, and the command exits with it.
             print(f"  the run is saved: go on with `verbatim gaps --resume {thread}`", file=sys.stderr)
@@ -2231,8 +2228,8 @@ def _write_report(corpus: CorpusStore, saver: Any, held: Any, thread: str, topic
             else:
                 print()
                 print(document)
-        print(f"\n  the team: {_team_line(outcome)}")
-        print(f"  {_spent_footer(outcome.cost)}")
+        print(f"\n  the team: {runner.team_line(outcome)}")
+        print(f"  {runner.spent_line(outcome.cost)}")
         if outcome.error is not None:
             # As v1 failed: recorded as a failure, and the command exits with it.
             print(f"  the report is saved: go on with `verbatim report --resume {thread}`", file=sys.stderr)
@@ -2282,6 +2279,8 @@ def _print_outcome(outcome: Any, evidence: Any, *, team: bool = False) -> None:
     references and what it rests on, as v1 shows them, which agents made the
     calls, and what the run cost, from its ledger (I5). A team run says, as v1's
     team did, how many citations rest on a passage only the skeptic found."""
+    from verbatim.agents import runner
+
     mark = marking(outcome.status)
     if mark:
         print(f"[{mark}] {outcome.reason}".rstrip())
@@ -2305,8 +2304,8 @@ def _print_outcome(outcome: Any, evidence: Any, *, team: bool = False) -> None:
     if team and answer is not None:
         only, cited = from_skeptic(outcome.state.get("board", []), answer)
         print(f"\n  {only} of {cited} citation{'s' * (cited != 1)} rest on a passage only the skeptic found")
-    print(f"\n  the team: {_team_line(outcome)}")
-    print(f"  {_spent_footer(outcome.cost)}")
+    print(f"\n  the team: {runner.team_line(outcome)}")
+    print(f"  {runner.spent_line(outcome.cost)}")
 
 
 def from_skeptic(board: Sequence[Any], answer: Any) -> tuple[int, int]:
@@ -2315,27 +2314,6 @@ def from_skeptic(board: Sequence[Any], answer: Any) -> tuple[int, int]:
     adversarial = {evidence.chunk_id for evidence in board if not evidence.direct}
     cited = [citation.chunk_id for citation in answer.citations]
     return sum(chunk in adversarial for chunk in cited), len(cited)
-
-
-def _team(ledger: Sequence[Step]) -> str:
-    """Which agents made the model calls, in order, a run of calls by one agent once."""
-    names = [step.name for step in ledger if step.kind == "model"]
-    runs = [(name, len(list(group))) for name, group in itertools.groupby(names)]
-    return ", ".join(name if count == 1 else f"{name} ({count} calls)" for name, count in runs) or "no model call"
-
-
-def _team_line(outcome: Any) -> str:
-    """Which agents made the run's calls, and how many more its stopped sessions
-    made in nodes that never finished (runner.Outcome.lost)."""
-    lost = len(outcome.lost)
-    return _team(outcome.ledger) + (f"; {lost} more call{'s' if lost != 1 else ''} made in a session that stopped"
-                                     if lost else "")
-
-
-def _spent_footer(cost: Cost) -> str:
-    """What a run cost, from its ledger: the footer v1's clients' counters print."""
-    return (f"{cost.calls} model call{'s' if cost.calls != 1 else ''}, {cost.tokens_in:,} tokens in, "
-            f"{cost.tokens_out:,} out, {cost.seconds:.1f}s in the model")
 
 
 def _usage_footer(*clients: object) -> str:

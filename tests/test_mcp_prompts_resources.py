@@ -12,7 +12,6 @@ import pytest
 from verbatim.arxiv import Paper
 from verbatim.chunking import extract_pdf_chunks
 from verbatim.corpus import CorpusStore
-import verbatim.graph_supervisor as graph_supervisor
 import verbatim.mcp_server as mcp_server
 from verbatim.mcp_server import PAPER_TEXT_NOTE, build_server
 from verbatim.references import Reference
@@ -147,26 +146,21 @@ async def test_cite_check_walks_the_client_through_the_check_with_tools_it_has(s
 
 
 @pytest.mark.anyio
-async def test_verbatim_answer_spells_out_the_exact_call(state: Path, monkeypatch) -> None:
+async def test_verbatim_answer_spells_out_the_exact_call(state: Path) -> None:
     """The arguments as JSON, so the client cannot reword the question on the way."""
-    monkeypatch.setattr(graph_supervisor, "installed", lambda: True)
-
     async with Client(job_server(state, Local("unused"))) as client:
         tools = {tool.name for tool in (await client.list_tools()).tools}
-        deep = await _prompt_text(
-            client, "verbatim_answer",
-            {"question": QUESTION, "strategy": "deep", "supervisor": "langgraph"},
-        )
+        deep = await _prompt_text(client, "verbatim_answer", {"question": QUESTION, "strategy": "deep"})
         scoped = await _prompt_text(
             client, "verbatim_answer", {"question": QUESTION, "arxiv_id": "2608.11111"}
         )
 
-    assert _call_in(deep) == {"question": QUESTION, "strategy": "deep", "supervisor": "langgraph"}
-    assert _call_in(scoped) == {
-        "question": QUESTION, "strategy": "default", "supervisor": "builtin", "arxiv_id": "2608.11111",
-    }
+    assert _call_in(deep) == {"question": QUESTION, "strategy": "deep"}
+    assert _call_in(scoped) == {"question": QUESTION, "strategy": "default", "arxiv_id": "2608.11111"}
     assert {"ask", "get_job"} <= tools
     assert "Call ask" in deep and "get_job" in deep and "unchanged" in deep
+    # A result short of complete is said to be so first, as the command marks it (I2).
+    assert "result.mark" in deep and "result.reason" in deep
 
 
 @pytest.mark.anyio
@@ -179,12 +173,8 @@ async def test_literature_review_reads_its_arguments_from_text(state: Path) -> N
         )
         plain = await _prompt_text(client, "literature_review", {"topic": "magnetic flux"})
 
-    assert _call_in(chosen) == {
-        "topic": "magnetic flux", "sections": 3, "agents": True, "supervisor": "builtin",
-    }
-    assert _call_in(plain) == {
-        "topic": "magnetic flux", "sections": 4, "agents": False, "supervisor": "builtin",
-    }
+    assert _call_in(chosen) == {"topic": "magnetic flux", "sections": 3, "agents": True}
+    assert _call_in(plain) == {"topic": "magnetic flux", "sections": 4, "agents": False}
     assert "report" in tools
     assert "Call report" in chosen and "markdown" in chosen and "unchanged" in chosen
 
@@ -196,20 +186,12 @@ async def test_literature_review_reads_its_arguments_from_text(state: Path) -> N
         ("cite_check", {"question": "  "}, "question is empty"),
         ("verbatim_answer", {"question": "  "}, "question is empty"),
         ("verbatim_answer", {"question": QUESTION, "strategy": "sideways"}, "strategy must be one of"),
+        ("verbatim_answer", {"question": QUESTION, "supervisor": "langgraph"}, "supervisor is gone"),
+        ("verbatim_answer", {"question": QUESTION, "supervisor": "builtin"}, "supervisor is gone"),
         (
             "verbatim_answer",
-            {"question": QUESTION, "supervisor": "langgraph"},
-            "only applies with strategy deep",
-        ),
-        (
-            "verbatim_answer",
-            {"question": QUESTION, "strategy": "deep", "arxiv_id": "2608.11111"},
-            "no effect with deep",
-        ),
-        (
-            "verbatim_answer",
-            {"question": QUESTION, "strategy": "deep", "supervisor": "crew"},
-            "supervisor must be one of",
+            {"question": QUESTION, "strategy": "plan", "arxiv_id": "2608.11111"},
+            "no effect with plan",
         ),
         ("literature_review", {"topic": " "}, "topic is empty"),
         ("literature_review", {"topic": "flux", "sections": "four"}, "sections must be a whole number"),
@@ -219,7 +201,7 @@ async def test_literature_review_reads_its_arguments_from_text(state: Path) -> N
             "sections must be between",
         ),
         ("literature_review", {"topic": "flux", "agents": "maybe"}, "agents must be yes or no"),
-        ("literature_review", {"topic": "flux", "supervisor": "langgraph"}, "only applies with agents"),
+        ("literature_review", {"topic": "flux", "supervisor": "langgraph"}, "supervisor is gone"),
     ],
 )
 async def test_a_prompt_refuses_what_its_tool_would_refuse_and_says_why(
@@ -231,21 +213,6 @@ async def test_a_prompt_refuses_what_its_tool_would_refuse_and_says_why(
             await client.get_prompt(prompt, arguments)
 
     assert complaint in str(refused.value)
-
-
-@pytest.mark.anyio
-async def test_a_prompt_for_langgraph_without_its_extra_says_how_to_install_it(
-    state: Path, monkeypatch
-) -> None:
-    monkeypatch.setattr(graph_supervisor, "installed", lambda: False)
-
-    async with Client(job_server(state, Local("unused"))) as client:
-        with pytest.raises(MCPError) as refused:
-            await client.get_prompt(
-                "verbatim_answer", {"question": QUESTION, "strategy": "deep", "supervisor": "langgraph"}
-            )
-
-    assert "uv sync --extra langgraph" in str(refused.value)
 
 
 @pytest.mark.anyio

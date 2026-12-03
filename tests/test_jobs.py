@@ -224,6 +224,13 @@ class Model:
         self.calls.append("judge")
         return "a subject"
 
+    def complete_text(self, system, user):
+        self.calls.append("complete_text")
+        return "NEXT: done"
+
+    def for_role(self, name):
+        return self
+
 
 def test_each_model_call_is_named_as_the_jobs_stage(tmp_path) -> None:
     seen: list[str] = []
@@ -245,6 +252,25 @@ def test_each_model_call_is_named_as_the_jobs_stage(tmp_path) -> None:
         "section 2 of 3 (What is flux?): naming what the passages are about",
     ]
     assert done["result"] == {"usage_passes_through": True}
+
+
+def test_a_role_client_is_watched_too_named_for_its_role_and_stopped_by_a_cancel(tmp_path) -> None:
+    """v2's Lead, Verifier and agents each call a client of their role's (RoleCompletion.for_role)."""
+    model, seen = Model(), []
+
+    def work(job, progress):
+        lead = Watched(model, progress).for_role("lead")
+        lead.complete_text("s", "u")
+        seen.append(job.stage)
+        job.stop.set()
+        lead.complete_text("s", "u")  # stopped before it is made
+        return {"reached": "the end"}
+
+    runner = JobRunner(JobStore(tmp_path / "corpus.db"), work)
+    finished = _settled(runner, runner.submit("ask", {"question": "q"})["job_id"])
+
+    assert seen == ["the lead deciding what comes next"]
+    assert finished["status"] == "cancelled" and model.calls == ["complete_text"]
 
 
 def test_a_cancel_cannot_be_swallowed_by_a_fallback_that_catches_everything(tmp_path) -> None:

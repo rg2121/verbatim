@@ -205,14 +205,17 @@ def test_the_reranker_is_on_unless_turned_off(corpus: Path, monkeypatch) -> None
 
 
 def test_the_team_line_names_each_agent_once_for_a_run_of_its_calls() -> None:
+    from verbatim.agents import runner
     from verbatim.agents.state import Step
-    from verbatim.cli import _team
+
+    def team(ledger) -> str:
+        return runner.team_line(runner.Outcome("complete", None, None, "", None, tuple(ledger), {}))
 
     names = ["describer", "lead", "researcher", "researcher", "researcher", "lead", "writer", "lead"]
     ledger = [Step(key=(n,), kind="model", name=name) for n, name in enumerate(names)]
     ledger.insert(3, Step(key=(2, 1), kind="tool", name="search_chunks"))
-    assert _team(ledger) == "describer, lead, researcher (3 calls), lead, writer, lead"
-    assert _team([]) == "no model call"
+    assert team(ledger) == "describer, lead, researcher (3 calls), lead, writer, lead"
+    assert team([]) == "no model call"
 
 
 def test_the_model_flag_names_every_roles_model(corpus: Path, monkeypatch) -> None:

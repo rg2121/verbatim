@@ -28,8 +28,8 @@ from typing import Annotated, Any, Literal
 from mcp.server.mcpserver import Context
 from pydantic import BaseModel, Field
 
-from verbatim import config, graph_supervisor
-from verbatim.answers import OllamaToolCaller, RoleCompletion
+from verbatim import config
+from verbatim.answers import RoleCompletion
 from verbatim.corpus import CorpusStore
 from verbatim.embedding import FastEmbedEmbedder
 from verbatim.jobs import (
@@ -42,7 +42,6 @@ from verbatim.jobs import (
     role_models,
     work,
 )
-from verbatim.orchestrator import SUPERVISORS
 from verbatim.report import MAX_SECTIONS
 from verbatim.runs import ToolCallLog, recent_runs
 from verbatim.tools import (
@@ -273,37 +272,26 @@ Strategy = Annotated[
     Literal["default", "plan", "deep"],
     Field(
         description=(
-            "default: one search and one answer, as `verbatim ask`. plan: split a compound "
-            "question into parts and search for each. deep: retry with the next search strategy "
-            "until a quote verifies and the passages are on-subject; slower"
+            "default: the opening search and an answer, as `verbatim ask`. plan: the lead is told "
+            "to split a compound question and have each part researched. deep: a larger budget, "
+            "for the lead to have more researched; slower"
         )
     ),
 ]
 PaperScope = Annotated[
     str | None,
-    Field(description="Answer only from this paper: an arXiv ID, with or without a version. Not with deep"),
+    Field(description="Answer only from this paper: an arXiv ID, with or without a version. Not with plan"),
 ]
 Topic = Annotated[str, Field(description="What the review is about: a phrase, not a question")]
 SectionCount = Annotated[int, Field(description=f"Sections to plan: default 4, at most {MAX_SECTIONS}")]
 Agents = Annotated[
     bool,
-    Field(
-        description=(
-            "Retry a section that fails the check with the next search strategy, and append "
-            "what was tried; slower"
-        )
-    ),
+    Field(description="Write every section on the larger budget ask's deep has, as `verbatim report --agents`; slower"),
 ]
-# The choice `--supervisor` gives, on the two tools that climb a ladder.
-SUPERVISOR_CHOICE = (
-    "Which implementation climbs the ladder: builtin, a loop, or langgraph, a LangGraph state "
-    "machine running the same roles and checks"
-)
-AskSupervisor = Annotated[
-    Literal["builtin", "langgraph"], Field(description=f"{SUPERVISOR_CHOICE}. Only with deep")
-]
-ReportSupervisor = Annotated[
-    Literal["builtin", "langgraph"], Field(description=f"{SUPERVISOR_CHOICE}. Only with agents")
+# v2 has one supervisor, its Lead: the argument stays only to tell a client that still sends it.
+SUPERVISOR_GONE = "supervisor is gone: v2 answers through one supervisor, its Lead. Leave it out."
+Supervisor = Annotated[
+    str | None, Field(description="Gone: v2 answers through one supervisor, its Lead. Leave it out")
 ]
 JobId = Annotated[str, Field(description="The job_id that ask or report returned")]
 WaitSeconds = Annotated[
@@ -318,14 +306,15 @@ WaitSeconds = Annotated[
 
 ASK_DESCRIPTION = (
     "Answer a question with Verbatim's own pipeline and model, as `verbatim ask` does: search, "
-    "the answer, the quote check and its repair, what the passages are about, and references. "
-    "It can take minutes, so it returns a job_id at once: call get_job with it until status is "
-    "done. Use it when asked for Verbatim's answer."
+    "the answer, the quote check and its repair, what the passages are about, and references, "
+    "with how the run ended: result.status, and a mark when it is not complete. It can take "
+    "minutes, so it returns a job_id at once: call get_job with it until status is done. Use it "
+    "when asked for Verbatim's answer."
 )
 REPORT_DESCRIPTION = (
     "Write a sectioned literature review on a topic with Verbatim's model, every quote checked, as "
-    "`verbatim report` does. It takes minutes, so it returns a job_id at once: call get_job with it "
-    "until status is done."
+    "`verbatim report` does, with how the review and each section ended. It takes minutes, so it "
+    "returns a job_id at once: call get_job with it until status is done."
 )
 GET_JOB_DESCRIPTION = (
     "Collect an ask or report job: wait up to wait_seconds for it to finish, then say where it "
@@ -359,18 +348,12 @@ OVERVIEW_NOTE = (
 STRATEGIES = ("default", "plan", "deep")
 StrategyText = Annotated[str, Field(description="default, plan or deep, as for ask. Default: default")]
 SupervisorText = Annotated[
-    str,
-    Field(
-        description=(
-            "builtin or langgraph; langgraph needs deep for an answer, agents for a review. "
-            "Default: builtin"
-        )
-    ),
+    str, Field(description="Gone: v2 answers through one supervisor, its Lead. Leave it empty")
 ]
-PaperText = Annotated[str, Field(description="Answer only from this paper: an arXiv ID. Not with deep")]
+PaperText = Annotated[str, Field(description="Answer only from this paper: an arXiv ID. Not with plan")]
 SectionsText = Annotated[str, Field(description=f"Sections to plan, 1 to {MAX_SECTIONS}. Default: 4")]
 AgentsText = Annotated[
-    str, Field(description="yes to retry a section that fails the check with the next strategy. Default: no")
+    str, Field(description="yes to write every section on deep's larger budget. Default: no")
 ]
 CITE_CHECK_DESCRIPTION = (
     "Answer from the corpus yourself, checking every quote with verify_citations before showing it."
@@ -391,14 +374,13 @@ def build_server(
     allow_cloud: bool = False,
     completion: Any = None,
     encoder: Any = None,
-    tool_caller: Any = None,
 ) -> Any:
     """Create the MCP server, or stop if there is no corpus to serve.
 
     With `llm`, an Ollama model, it also runs `ask` and `report` as jobs; a cloud
-    model only with `allow_cloud`. Tests inject `completion`, `encoder` and
-    `tool_caller` instead, so no model loads. The embedder and the connection
-    tools use are opened on first use.
+    model only with `allow_cloud`. Tests inject `completion` and `encoder`
+    instead, so no model loads. The embedder and the connection tools use are
+    opened on first use.
     """
     from mcp.server.mcpserver import MCPServer
     from mcp.server.mcpserver.exceptions import ResourceError, ResourceNotFoundError, ToolError
@@ -618,7 +600,6 @@ def build_server(
         state=state,
         embedder=embedder,
         completion=(lambda: completion) if completion is not None else (lambda: RoleCompletion(llm)),
-        caller=lambda: _tool_caller(completion, tool_caller, llm),
         models=models,
         ledger={"model": embedding_model, "llm": llm, "via": "mcp"},
     )
@@ -645,14 +626,15 @@ def build_server(
         question: Question,
         strategy: Strategy = "default",
         arxiv_id: PaperScope = None,
-        supervisor: AskSupervisor = "builtin",
+        supervisor: Supervisor = None,
     ) -> JobView:
         def prepare() -> dict[str, Any]:
+            _refuse_supervisor(supervisor)
             text = _question_text(question)
             scoped = arxiv_id is not None and bool(arxiv_id.strip())
-            _ask_choices(strategy, supervisor, scoped=scoped)
+            _ask_choices(strategy, scoped=scoped)
             scope = held_version(corpus_store(), arxiv_id) if scoped else None
-            return {"question": text, "strategy": strategy, "arxiv_id": scope, "supervisor": supervisor}
+            return {"question": text, "strategy": strategy, "arxiv_id": scope}
 
         arguments = {
             "question": question, "strategy": strategy, "arxiv_id": arxiv_id, "supervisor": supervisor,
@@ -663,12 +645,13 @@ def build_server(
         topic: Topic,
         sections: SectionCount = 4,
         agents: Agents = False,
-        supervisor: ReportSupervisor = "builtin",
+        supervisor: Supervisor = None,
     ) -> JobView:
         def prepare() -> dict[str, Any]:
+            _refuse_supervisor(supervisor)
             text = _topic_text(topic)
-            _report_choices(sections, agents, supervisor)
-            return {"topic": text, "sections": sections, "agents": agents, "supervisor": supervisor}
+            _report_choices(sections)
+            return {"topic": text, "sections": sections, "agents": agents}
 
         arguments = {"topic": topic, "sections": sections, "agents": agents, "supervisor": supervisor}
         return JobView(**await start("report", arguments, prepare))
@@ -721,47 +704,49 @@ def build_server(
     def verbatim_answer(
         question: Question,
         strategy: StrategyText = "default",
-        supervisor: SupervisorText = "builtin",
+        supervisor: SupervisorText = "",
         arxiv_id: PaperText = "",
     ) -> str:
         try:
+            _refuse_supervisor(supervisor)
             text = _question_text(question)
             scope = arxiv_id.strip()
-            _ask_choices(strategy, supervisor, scoped=bool(scope))
+            _ask_choices(strategy, scoped=bool(scope))
         except ValueError as error:
             raise refused(error) from error
-        arguments = {"question": text, "strategy": strategy, "supervisor": supervisor}
+        arguments = {"question": text, "strategy": strategy}
         if scope:
             arguments["arxiv_id"] = scope
         return _relay_prompt(
             "Get Verbatim's own answer to this question, written by its model and checked against "
             "the passages:",
             text, "ask", arguments,
+            "first, if result.mark is set, say so with result.reason: the run did not end complete. Then "
             "show the answer unchanged, with its [n] markers, quotes and references, and report any "
-            "subject warning, rejected citation or quotation problem the result lists. If the "
-            "result has a ladder, say in one line which strategies it tried.",
+            "subject warning, rejected citation or quotation problem the result lists.",
         )
 
     def literature_review(
         topic: Topic,
         sections: SectionsText = "4",
         agents: AgentsText = "no",
-        supervisor: SupervisorText = "builtin",
+        supervisor: SupervisorText = "",
     ) -> str:
         try:
+            _refuse_supervisor(supervisor)
             text = _topic_text(topic)
             planned = _sections_from(sections)
             retrying = _yes_or_no(agents, "agents")
-            _report_choices(planned, retrying, supervisor)
+            _report_choices(planned)
         except ValueError as error:
             raise refused(error) from error
         return _relay_prompt(
             "Have Verbatim write a literature review on this topic, every quote checked against "
             "its passage:",
             text, "report",
-            {"topic": text, "sections": planned, "agents": retrying, "supervisor": supervisor},
+            {"topic": text, "sections": planned, "agents": retrying},
             "show the review in result.markdown unchanged, with its references, and say which "
-            "sections declined or were gaps, as result.sections lists them.",
+            "sections did not end complete, as result.sections lists their status.",
         )
 
     for function, name, title, description in (
@@ -772,20 +757,10 @@ def build_server(
     return server
 
 
-def _tool_caller(completion: Any, tool_caller: Any, llm: str | None) -> Any:
-    """The model that chooses tools on the ladder's last rung, as the page builds it."""
-    if tool_caller is not None:
-        return tool_caller
-    if completion is not None:
-        # An injected model is the whole backend: never build an Ollama caller behind it.
-        return completion if hasattr(completion, "choose_tool") else None
-    return OllamaToolCaller(config.role_model("planner", llm))
-
-
-def _supervisor_ready(supervisor: str) -> None:
-    """Refuse LangGraph before a job is queued: failing once it ran would leave a failed run."""
-    if supervisor == "langgraph" and not graph_supervisor.installed():
-        raise ValueError(graph_supervisor.MISSING)
+def _refuse_supervisor(supervisor: str | None) -> None:
+    """v2 has one supervisor, its Lead: a client that still names one is told so."""
+    if supervisor:
+        raise ValueError(SUPERVISOR_GONE)
 
 
 def _question_text(question: str) -> str:
@@ -802,37 +777,20 @@ def _topic_text(topic: str) -> str:
     return text
 
 
-def _ask_choices(strategy: str, supervisor: str, *, scoped: bool) -> None:
+def _ask_choices(strategy: str, *, scoped: bool) -> None:
     """What `ask` refuses, from the tool or its prompt, as the CLI refuses it."""
     if strategy not in STRATEGIES:
         raise ValueError(f"strategy must be one of {', '.join(STRATEGIES)}, got {strategy!r}")
-    if supervisor not in SUPERVISORS:
-        raise ValueError(f"supervisor must be one of {', '.join(SUPERVISORS)}, got {supervisor!r}")
-    if supervisor != "builtin" and strategy != "deep":
+    if scoped and strategy == "plan":
         raise ValueError(
-            "supervisor only applies with strategy deep; without it ask climbs no "
-            "ladder. Use deep or leave supervisor as builtin."
+            "arxiv_id has no effect with plan: a run kept to one paper does no research. Drop one of the two."
         )
-    if scoped and strategy == "deep":
-        raise ValueError(
-            "arxiv_id has no effect with deep: each rung of the ladder sets its own "
-            "retrieval. Drop one of the two."
-        )
-    _supervisor_ready(supervisor)
 
 
-def _report_choices(sections: int, agents: bool, supervisor: str) -> None:
+def _report_choices(sections: int) -> None:
     """What `report` refuses, from the tool or its prompt."""
     if not 1 <= sections <= MAX_SECTIONS:
         raise ValueError(f"sections must be between 1 and {MAX_SECTIONS}")
-    if supervisor not in SUPERVISORS:
-        raise ValueError(f"supervisor must be one of {', '.join(SUPERVISORS)}, got {supervisor!r}")
-    if supervisor != "builtin" and not agents:
-        raise ValueError(
-            "supervisor only applies with agents; the plain report runs a single rung "
-            "and climbs no ladder. Set agents or leave supervisor as builtin."
-        )
-    _supervisor_ready(supervisor)
 
 
 def _sections_from(text: str) -> int:

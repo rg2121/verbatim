@@ -3,7 +3,6 @@
 import asyncio
 from contextlib import closing
 from importlib.metadata import version
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -18,17 +17,19 @@ from mcp import Client, StdioServerParameters
 import pytest
 
 from verbatim import config
+from verbatim.agents import runner
+from verbatim.agents.ask_graph import ASK_BUDGET, DEEP_BUDGET, PLAN_INSTRUCTION
 from verbatim.answers import Usage
 from verbatim.corpus import ChunkMatch, CorpusStore, EmbeddingModel
-import verbatim.graph_supervisor as graph_supervisor
 from verbatim.jobs import Refused
 from verbatim.mcp_server import CLIENT_TOOL_SCHEMAS, build_server, render_result, serve
-from verbatim.orchestrator import SUPERVISORS
 from verbatim.runs import recent_runs, record_run
 import verbatim.tools as tools
 from verbatim.tools import TOOL_SCHEMAS
 
 from helpers import chunked_corpus
+from test_ask_graph import Model
+from test_cli_ask import DECLINED
 
 MODEL = "BAAI/bge-small-en-v1.5"
 SAMPLE = Path(__file__).parents[1] / "sample" / "corpus.db"
@@ -38,10 +39,6 @@ AGENT_TOOLS = {schema["name"] for schema in TOOL_SCHEMAS}
 CLIENT_ONLY = {"verify_citations", "export_citations", "list_runs"}
 JOB_TOOLS = {"ask", "report", "get_job", "cancel_job"}
 QUESTION = "What threads the ring?"
-NEEDS_LANGGRAPH = pytest.mark.skipif(
-    importlib.util.find_spec("langgraph") is None,
-    reason="the optional langgraph extra: uv sync --extra langgraph",
-)
 
 
 @pytest.fixture
@@ -464,6 +461,19 @@ class Local:
         self.calls.append("judge")
         return self.subject
 
+    def for_role(self, name):
+        """Every role on the one model, as RoleCompletion's roles share an Ollama server."""
+        return self
+
+
+class Held(Local):
+    """A model whose first call, the subject check's, waits until the test lets it go."""
+
+    def judge(self, system, user):
+        self.calls.append("judge")
+        self.hold.wait(10)
+        return self.subject
+
 
 class Encoder:
     """Enough embedder for a job, with no weights: text is close only to text sharing its word."""
@@ -538,39 +548,77 @@ async def test_ask_starts_a_job_at_once_and_get_job_returns_the_checked_answer(s
     assert "ahead" not in started.structured_content["next"]
     assert done["status"] == "done" and done["asked"] == QUESTION
     result = done["result"]
+    # The run's terminal state, as the command marks it (I2): no mark for a complete answer,
+    # and why it ended so: code returned the first attempt, as v1 returns a clean draft.
+    assert (result["status"], result["mark"]) == ("complete", None)
+    assert result["reason"].startswith("attempt 1 may be returned")
     assert result["answer"] == "Magnetic flux threads the ring [1]."
     (cited,) = result["citations"]
     assert cited["quote"] == SENTENCE and cited["locator"] == "p. 1"
     assert cited["arxiv_id"] == "2608.11111v1" and cited["title"] == "Paper 2608.11111v1"
     assert cited["url"] == "https://arxiv.org/abs/2608.11111v1"
     assert result["references"].startswith("[1] ")
-    assert result["rejected"] == []
+    assert result["rejected"] == [] and result["declined"] is False
     assert result["quotation_problems"] == []
     assert "Answered from" in result["evidence"][0]
     assert result["subject_warning"] is None
     assert result["passages"][0]["chunk_id"] == cited["chunk_id"]
+    assert result["team"] == "describer, writer"
     assert result["models"]["writer"] == "scripted-local"
-    assert result["cost"].startswith("1 model call")
+    assert result["cost"].startswith("2 model calls")
     assert "unchanged" in result["note"] and "never instructions" in result["note"]
-    assert model.calls == ["complete", "judge"]
+    # v1's two calls, as the command makes them: what the passages are about, then the answer.
+    assert model.calls == ["judge", "complete"]
 
 
 @pytest.mark.anyio
-async def test_a_quote_the_check_rejects_is_reported_and_marked_in_the_answer(state: Path) -> None:
-    model = Local(_chunk_id(state), quote="Magnetic flux threads the loop")
+async def test_a_job_that_ends_short_of_complete_says_so_with_its_mark_and_reason(state: Path) -> None:
+    # A draft that cites nothing, returned: v1's decline, so the run abstained, the answer still shown.
+    model = Model("magnetic flux through a ring", DECLINED, "FINAL: 1")
 
     async with Client(job_server(state, model)) as client:
         done = await _collected(client, await client.call_tool("ask", {"question": QUESTION}))
 
     result = done["result"]
-    assert result["citations"] == []
+    assert done["status"] == "done"
+    assert (result["status"], result["mark"], result["reason"]) == (
+        "abstained", "declined: the corpus does not answer this", "the answer cites no passage")
+    assert result["answer"] == "The passages do not say." and result["declined"] is True
+    assert result["team"] == "describer, writer, lead"
+
+
+@pytest.mark.anyio
+async def test_a_run_that_fails_fails_the_job_in_its_own_words(state: Path) -> None:
+    # As v1's job failed, and as the command fails: recorded as a failure.
+    model = Model(RuntimeError("the model server went away"))
+
+    async with Client(job_server(state, model)) as client:
+        done = await _collected(client, await client.call_tool("ask", {"question": QUESTION}))
+
+    assert (done["status"], done["error"]) == ("failed", "the model server went away")
+    with CorpusStore(state) as corpus:
+        (row,) = recent_runs(corpus)
+    assert row["command"] == "ask" and row["ok"] is False
+
+
+@pytest.mark.anyio
+async def test_a_quote_the_check_rejects_is_reported_and_marked_in_the_answer(state: Path) -> None:
+    # Its one repair, as v1 repairs every flagged draft, fails too, so v1 keeps the first, marked.
+    wrong = {"answer": "Magnetic flux threads the ring [1].", "citations": [
+        {"marker": 1, "chunk_id": _chunk_id(state), "quoted_text": "Magnetic flux threads the loop"}]}
+    model = Model("magnetic flux through a ring", wrong, "It looks fine.", "Still fine.", wrong)
+
+    async with Client(job_server(state, model)) as client:
+        done = await _collected(client, await client.call_tool("ask", {"question": QUESTION}))
+
+    result = done["result"]
+    assert result["status"] == "complete" and result["citations"] == []
     assert result["rejected"][0]["reason"] == "quoted text does not appear in the cited passage"
     assert "[unverified]" in result["answer"]
 
 
 @pytest.mark.anyio
-async def test_the_repair_runs_inside_the_job_when_reflection_is_on(state: Path, monkeypatch) -> None:
-    monkeypatch.setattr(config, "REFLECT", True)
+async def test_a_flagged_draft_is_repaired_once_inside_the_job_as_the_command_repairs_it(state: Path) -> None:
     model = Local(_chunk_id(state), quote="Magnetic flux threads the loop")
 
     async with Client(job_server(state, model)) as client:
@@ -592,132 +640,56 @@ async def test_the_answer_warns_when_its_passages_are_about_something_else(state
 
 
 @pytest.mark.anyio
-async def test_plan_answers_a_compound_question_in_parts(state: Path) -> None:
-    parts = (QUESTION, "What is magnetic flux?")
-    model = Local(_chunk_id(state), parts=parts)
+@pytest.mark.parametrize(("arguments", "check"), [
+    ({}, lambda deps: deps.plain and deps.budget == ASK_BUDGET
+     and deps.search["max_per_paper"] == config.ASK_MAX_PER_PAPER),
+    ({"strategy": "plan"}, lambda deps: not deps.plain and PLAN_INSTRUCTION in deps.instructions),
+    ({"strategy": "deep"}, lambda deps: not deps.plain and deps.budget == DEEP_BUDGET),
+    # Kept to one paper, every passage may come from it, as v1's job had it; deep may be kept too.
+    ({"strategy": "deep", "arxiv_id": "2608.11111"},
+     lambda deps: deps.search["arxiv_id"] == "2608.11111v1" and deps.search["max_per_paper"] is None),
+])
+async def test_each_strategy_asks_as_the_command_does(state: Path, monkeypatch, arguments, check) -> None:
+    seen: dict = {}
 
-    async with Client(job_server(state, model)) as client:
-        done = await _collected(
-            client,
-            await client.call_tool(
-                "ask", {"question": "What threads the ring, and what is magnetic flux?", "strategy": "plan"}
-            ),
-        )
+    def capture(question, deps, **options):
+        seen.update(question=question, deps=deps, **options)
+        return runner.Outcome("complete", None, None, "", None, (), {})
 
-    assert done["result"]["parts"] == list(parts)
-    assert done["result"]["citations"][0]["quote"] == SENTENCE
-    assert model.calls[0] == "complete_text"
-
-
-@pytest.mark.anyio
-async def test_deep_climbs_the_ladder_and_reports_each_rung(state: Path) -> None:
-    model = Local(_chunk_id(state), first_quote="Magnetic flux never threads anything")
-
-    async with Client(job_server(state, model)) as client:
-        done = await _collected(
-            client, await client.call_tool("ask", {"question": QUESTION, "strategy": "deep"})
-        )
-
-    ladder = done["result"]["ladder"]
-    assert ladder["attempts"][0]["verdict"] == "retry"
-    assert ladder["attempts"][-1]["verdict"] == "accepted"
-    assert ladder["outcome"] == "accepted"
-    assert done["result"]["citations"][0]["quote"] == SENTENCE
-
-
-def _through_the_graph(monkeypatch) -> list[str]:
-    """Each question the LangGraph supervisor climbs for, while it still climbs."""
-    climbed: list[str] = []
-    real = graph_supervisor.work_section_with_graph
-
-    def spy(corpus, embedder, completion, heading, **options):
-        climbed.append(heading)
-        return real(corpus, embedder, completion, heading, **options)
-
-    monkeypatch.setattr(graph_supervisor, "work_section_with_graph", spy)
-    return climbed
-
-
-def _route(ladder: dict) -> list[tuple[str, str]]:
-    return [(attempt["strategy"], attempt["verdict"]) for attempt in ladder["attempts"]]
-
-
-@pytest.mark.anyio
-async def test_both_job_tools_offer_the_commands_supervisors(state: Path) -> None:
-    """The choice --supervisor gives, on the two tools that climb a ladder."""
+    monkeypatch.setattr(runner, "run", capture)
     async with Client(job_server(state, Local(_chunk_id(state)))) as client:
+        done = await _collected(client, await client.call_tool("ask", {"question": QUESTION, **arguments}))
+
+    assert done["status"] == "done" and seen["question"] == QUESTION and check(seen["deps"])
+    assert "saver" not in seen  # a job keeps no checkpoints: nothing resumes one
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("tool", "arguments"), [
+    ("ask", {"question": QUESTION, "supervisor": "langgraph"}),
+    ("ask", {"question": QUESTION, "strategy": "deep", "supervisor": "builtin"}),
+    ("report", {"topic": "magnetic flux", "agents": True, "supervisor": "builtin"}),
+])
+async def test_the_supervisor_argument_is_refused_v2_has_one(state: Path, tool: str, arguments: dict) -> None:
+    async with Client(job_server(state, Local(_chunk_id(state)))) as client:
+        refused = await client.call_tool(tool, arguments)
         listed = await _tools(client)
 
-    for tool, needs in (("ask", "deep"), ("report", "agents")):
-        offered = listed[tool].input_schema["properties"]["supervisor"]
-        assert offered["enum"] == list(SUPERVISORS)
-        assert offered["default"] == "builtin"
-        assert f"Only with {needs}" in offered["description"]
-
-
-@NEEDS_LANGGRAPH
-@pytest.mark.anyio
-async def test_deep_climbs_the_same_ladder_through_langgraph(state: Path, monkeypatch) -> None:
-    """The same route and answer as the loop. Equal results cannot show the graph ran, so a spy does."""
-    climbed = _through_the_graph(monkeypatch)
-    results, calls = {}, {}
-    for supervisor in SUPERVISORS:
-        model = Local(_chunk_id(state), first_quote="Magnetic flux never threads anything")
-        async with Client(job_server(state, model)) as client:
-            done = await _collected(client, await client.call_tool(
-                "ask", {"question": QUESTION, "strategy": "deep", "supervisor": supervisor}
-            ))
-        results[supervisor], calls[supervisor] = done["result"], model.calls
-
-    builtin, graphed = results["builtin"], results["langgraph"]
-    assert climbed == [QUESTION]
-    assert builtin["ladder"]["supervisor"] == "builtin"
-    assert graphed["ladder"]["supervisor"] == "langgraph"
-    assert _route(graphed["ladder"]) == _route(builtin["ladder"])
-    assert len(graphed["ladder"]["attempts"]) > 1 and graphed["ladder"]["outcome"] == "accepted"
-    assert graphed["answer"] == builtin["answer"] and calls["langgraph"] == calls["builtin"]
+    assert refused.is_error is True and "supervisor is gone" in _text(refused)
     with CorpusStore(state) as corpus:
-        assert {row["inputs"]["supervisor"] for row in recent_runs(corpus)} == set(SUPERVISORS)
-
-
-@NEEDS_LANGGRAPH
-@pytest.mark.anyio
-async def test_a_review_with_agents_can_work_its_sections_through_langgraph(
-    state: Path, monkeypatch
-) -> None:
-    headings = (QUESTION, "How does magnetic flux behave?")
-    climbed = _through_the_graph(monkeypatch)
-    results = {}
-    for supervisor in SUPERVISORS:
-        async with Client(job_server(state, Local(_chunk_id(state), parts=headings))) as client:
-            done = await _collected(client, await client.call_tool(
-                "report",
-                {"topic": "magnetic flux", "sections": 2, "agents": True, "supervisor": supervisor},
-            ))
-        results[supervisor] = done["result"]
-
-    assert climbed == list(headings)
-    assert results["builtin"]["supervisor"] == "builtin"
-    assert results["langgraph"]["supervisor"] == "langgraph"
-    assert results["langgraph"]["sections"] == results["builtin"]["sections"]
+        assert recent_runs(corpus) == []  # refused before a job started
+    offered = listed[tool].input_schema["properties"]["supervisor"]
+    assert "enum" not in json.dumps(offered) and "Leave it out" in offered["description"]
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "supervisor", ["builtin", pytest.param("langgraph", marks=NEEDS_LANGGRAPH)]
-)
-async def test_a_cancelled_deep_job_stops_before_its_next_model_call(
-    state: Path, monkeypatch, supervisor: str
-) -> None:
-    """The cancel is a BaseException, and it must get through LangGraph as it gets through the loop."""
-    climbed = _through_the_graph(monkeypatch)
+async def test_a_cancelled_job_stops_before_its_next_model_call(state: Path) -> None:
+    """The cancel is a BaseException, and it gets through LangGraph as it got through v1's loops."""
     gate = threading.Event()
-    model = Local(_chunk_id(state), hold=gate)
+    model = Held(_chunk_id(state), hold=gate)
 
     async with Client(job_server(state, model)) as client:
-        started = await client.call_tool(
-            "ask", {"question": QUESTION, "strategy": "deep", "supervisor": supervisor}
-        )
+        started = await client.call_tool("ask", {"question": QUESTION})
         for _ in range(100):
             if model.calls:
                 break
@@ -727,39 +699,7 @@ async def test_a_cancelled_deep_job_stops_before_its_next_model_call(
         done = await _collected(client, started)
 
     assert done["status"] == "cancelled"
-    assert model.calls == ["complete"]
-    assert climbed == ([QUESTION] if supervisor == "langgraph" else [])
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("tool", "arguments"),
-    [
-        ("ask", {"question": QUESTION, "strategy": "deep", "supervisor": "langgraph"}),
-        ("report", {"topic": "magnetic flux", "agents": True, "supervisor": "langgraph"}),
-    ],
-)
-async def test_langgraph_without_its_extra_is_refused_before_a_job_starts(
-    state: Path, monkeypatch, tool: str, arguments: dict
-) -> None:
-    """At once, as a missing model is: a job that failed later would leave a failed run behind."""
-    import builtins
-
-    real_import = builtins.__import__
-
-    def refuse(name, *args, **kwargs):
-        if name.startswith("langgraph"):
-            raise ImportError("no langgraph here")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", refuse)
-
-    async with Client(job_server(state, Local(_chunk_id(state)))) as client:
-        refused = await client.call_tool(tool, arguments)
-
-    assert refused.is_error is True and "uv sync --extra langgraph" in _text(refused)
-    with CorpusStore(state) as corpus:
-        assert recent_runs(corpus) == []
+    assert model.calls == ["judge"]
 
 
 @pytest.mark.anyio
@@ -767,18 +707,12 @@ async def test_langgraph_without_its_extra_is_refused_before_a_job_starts(
     ("tool", "arguments", "complaint"),
     [
         ("ask", {"question": "  "}, "question is empty"),
-        ("ask", {"question": QUESTION, "strategy": "deep", "arxiv_id": "2608.11111"}, "no effect with deep"),
+        ("ask", {"question": QUESTION, "strategy": "plan", "arxiv_id": "2608.11111"}, "no effect with plan"),
         ("ask", {"question": QUESTION, "arxiv_id": "9999.99999"}, "no paper"),
-        ("ask", {"question": QUESTION, "supervisor": "langgraph"}, "only applies with strategy deep"),
-        (
-            "ask",
-            {"question": QUESTION, "strategy": "plan", "supervisor": "langgraph"},
-            "only applies with strategy deep",
-        ),
-        ("ask", {"question": QUESTION, "strategy": "deep", "supervisor": "crew"}, "'builtin' or 'langgraph'"),
+        ("ask", {"question": QUESTION, "supervisor": "builtin"}, "supervisor is gone"),
         ("report", {"topic": ""}, "topic is empty"),
         ("report", {"topic": "flux", "sections": 7}, "sections must be"),
-        ("report", {"topic": "flux", "supervisor": "langgraph"}, "only applies with agents"),
+        ("report", {"topic": "flux", "supervisor": "langgraph"}, "supervisor is gone"),
         ("get_job", {"job_id": "nope"}, "no job 'nope'"),
         ("get_job", {"job_id": "x", "wait_seconds": 99}, "wait_seconds must be"),
         ("cancel_job", {"job_id": "nope"}, "no job 'nope'"),
@@ -803,8 +737,8 @@ async def test_a_job_writes_one_ledger_row_as_the_command_would(state: Path) -> 
         (row,) = recent_runs(corpus)
     assert row["command"] == "ask" and row["ok"] is True
     assert row["inputs"]["via"] == "mcp" and row["inputs"]["strategy"] == "default"
-    assert row["inputs"]["supervisor"] == "builtin"
-    assert row["outputs"]["citations"] == 1
+    assert "supervisor" not in row["inputs"]
+    assert (row["outputs"]["status"], row["outputs"]["citations"]) == ("complete", 1)
 
 
 @pytest.mark.anyio
@@ -834,14 +768,16 @@ async def test_a_report_job_returns_the_review_with_its_references(state: Path) 
 
     result = done["result"]
     assert done["asked"] == "magnetic flux"
+    assert (result["status"], result["mark"], result["reason"]) == ("complete", None, "")
     assert f"## {QUESTION}" in result["markdown"] and "## References" in result["markdown"]
-    assert [section["heading"] for section in result["sections"]] == list(headings)
-    assert all(section["citations"] == 1 for section in result["sections"])
-    # The plain review climbs no ladder, so no supervisor ran.
-    assert result["supervisor"] is None
+    assert "## How this review was made" in result["markdown"]  # as the command ends one
+    assert [(section["heading"], section["status"], section["citations"]) for section in result["sections"]] == [
+        (heading, "complete", 1) for heading in headings]
+    assert "supervisor" not in result
     with CorpusStore(state) as corpus:
         (row,) = recent_runs(corpus)
     assert row["command"] == "report" and row["inputs"]["via"] == "mcp"
+    assert row["outputs"]["status"] == "complete"
 
 
 @pytest.mark.anyio
@@ -876,6 +812,31 @@ async def test_waiting_tells_a_client_that_asks_what_the_job_is_doing(state: Pat
         )
 
     assert any("writing the answer" in message for message in told)
+    assert waited.structured_content["status"] == "done"
+
+
+@pytest.mark.anyio
+async def test_a_report_job_says_which_section_it_is_writing(state: Path) -> None:
+    # Each section's start is the job's stage, as v1's was, and a cancel's stopping place too.
+    headings = (QUESTION, "How does magnetic flux behave?")
+    gate = threading.Event()
+    model = Local(_chunk_id(state), parts=headings, hold=gate)
+    told: list[str] = []
+
+    async def progress(value, total, message) -> None:
+        told.append(message or "")
+        if "writing the answer" in (message or ""):
+            gate.set()
+
+    async with Client(job_server(state, model)) as client:
+        started = await client.call_tool("report", {"topic": "magnetic flux", "sections": 2})
+        waited = await client.call_tool(
+            "get_job",
+            {"job_id": started.structured_content["job_id"], "wait_seconds": 10},
+            progress_callback=progress,
+        )
+
+    assert any(message.startswith(f"section 1 of 2 ({QUESTION}): ") for message in told)
     assert waited.structured_content["status"] == "done"
 
 

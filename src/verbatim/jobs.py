@@ -28,14 +28,11 @@ from urllib.request import urlopen
 from uuid import uuid4
 
 from verbatim import config
-from verbatim.answers import Answer, answer_from_matches, subject_check
+from verbatim.answers import Answer
 from verbatim.citations import locator, render_bibliography, render_locator
 from verbatim.corpus import CorpusStore
 from verbatim.evidence import describe_evidence
-from verbatim.orchestrator import Meters, _supervisor, orchestrate
 from verbatim.report import render_markdown
-from verbatim.research import research
-from verbatim.retrieval import default_search_options, hybrid_search
 from verbatim.runs import ToolCallLog, record_run
 
 # Jobs that may wait behind the running one.
@@ -50,7 +47,13 @@ STAGES = {
     "complete_text": "planning",
     "judge": "naming what the passages are about",
     "revise": "repairing what the quote check flagged",
-    "choose_tool": "choosing what to search",
+}
+# What each of v2's agents is doing, by the role its client was asked for (RoleCompletion.for_role).
+ROLE_STAGES = {
+    "lead": "the lead deciding what comes next",
+    "verifier": "the verifier deciding on each citation",
+    "researcher": "a researcher searching",
+    "skeptic": "the skeptic testing a claim",
 }
 NEXT = {
     "queued": "Queued. Call get_job again with this job_id.",
@@ -207,17 +210,22 @@ class Progress:
 
 
 class Watched:
-    """A model client that names each call as the job's stage, and stops a cancelled job first."""
+    """A model client that names each call as the job's stage, and stops a cancelled
+    job first: the clients of v2's roles too, named for the role."""
 
-    def __init__(self, client: Any, progress: Progress) -> None:
+    def __init__(self, client: Any, progress: Progress, role: str | None = None) -> None:
         self._client = client
         self._progress = progress
+        self._role = role
+
+    def for_role(self, name: str) -> Watched:
+        return Watched(self._client.for_role(name), self._progress, role=name)
 
     def __getattr__(self, name: str) -> Any:
         attribute = getattr(self._client, name)
-        activity = STAGES.get(name)
-        if activity is None or not callable(attribute):
+        if name not in STAGES or not callable(attribute):
             return attribute
+        activity = ROLE_STAGES.get(self._role or "", STAGES[name])
 
         def watched(*args: Any, **kwargs: Any) -> Any:
             self._progress.check()
@@ -474,124 +482,73 @@ class Backend:
     state: Path
     embedder: Callable[[], Any]
     completion: Callable[[], Any]
-    caller: Callable[[], Any]
     models: dict[str, str]
     ledger: dict[str, Any]
 
 
 def work(backend: Backend, job: Job, progress: Progress) -> dict[str, Any]:
     """Run one job on its own corpus connection and model clients, as the command would."""
-    completion = Watched(backend.completion(), progress)
-    # Only the ladder's last rung chooses tools.
-    climbs = job.inputs.get("strategy") == "deep" or (job.kind == "report" and job.inputs["agents"])
-    built = backend.caller() if climbs else None
-    caller = Watched(built, progress) if built is not None else None
-    meters = Meters(completion, caller)
-    spent = meters.mark()
     embedder = backend.embedder()
     with CorpusStore(backend.state) as corpus:
         if job.kind == "ask":
-            result = _ask(corpus, embedder, completion, caller, job.inputs, progress, backend.ledger)
+            result, cost = _ask(corpus, embedder, backend, job.inputs, progress)
         elif job.kind == "report":
-            result = _report(corpus, embedder, completion, caller, job.inputs, progress, backend.ledger)
+            result, cost = _report(corpus, embedder, backend, job.inputs, progress)
         else:
             raise ValueError(f"unknown job kind {job.kind!r}")
-    cost = meters.since(spent)
-    return {
-        **result,
-        "models": backend.models,
-        "cost": (
-            f"{cost.calls} model call{'s' if cost.calls != 1 else ''}, {cost.tokens_in:,} tokens "
-            f"in, {cost.tokens_out:,} out, {cost.seconds:.1f}s in the model"
-            if meters.usages else "cost not reported"
-        ),
-        "note": RELAY_NOTE,
-    }
+    return {**result, "models": backend.models, "cost": cost, "note": RELAY_NOTE}
+
+
+def _command(backend: Backend, command: str, *flags: str) -> list[str]:
+    """A command's arguments as the server was started: its corpus and its models."""
+    llm = backend.ledger.get("llm")
+    return [command, "--state", str(backend.state), "--model", backend.ledger["model"],
+            *(["--llm", llm] if llm else []), *flags]
 
 
 def _ask(
-    corpus: CorpusStore,
-    embedder: Any,
-    completion: Any,
-    caller: Any,
-    inputs: dict[str, Any],
-    progress: Progress,
-    ledger: dict[str, Any],
-) -> dict[str, Any]:
-    """`verbatim ask`, with --plan or --deep as the strategy says, and --supervisor for the ladder."""
+    corpus: CorpusStore, embedder: Any, backend: Backend, inputs: dict[str, Any], progress: Progress
+) -> tuple[dict[str, Any], str]:
+    """`verbatim ask` through v2, with --plan or --deep as the strategy says: the
+    command's own settings, and how the run ended (I2) with what it shows. Kept to
+    one paper, every passage may come from it, as v1's job had it."""
+    from verbatim.agents import ask_graph, runner
+    from verbatim.agents.contract import ABSTAINED, marking
+    from verbatim.agents.scoped import ScopedCorpus
+    from verbatim.cli import ask_settings, build_parser
+
     question, strategy, scope = inputs["question"], inputs["strategy"], inputs.get("arxiv_id")
-    supervisor = inputs["supervisor"]
-    with record_run(
-        corpus, "ask", **ledger, passages=config.ASK_PASSAGES, strategy=strategy, supervisor=supervisor
-    ) as run:
-        if strategy == "deep":
-            section, climbed = _supervisor(supervisor)(
-                corpus, embedder, completion, question,
-                caller=caller,
-                per_section=config.ASK_PASSAGES,
-                max_per_paper=config.ASK_MAX_PER_PAPER,
-                on_attempt=lambda name, rung, rungs: progress.enter(f"rung {rung} of {rungs} ({name})"),
-            )
-            answer = section.answer
-            run.record(citations=len(answer.citations), rejected=len(answer.rejected),
-                       declined=answer.declined, attempts=len(climbed.attempts),
-                       outcome=climbed.outcome)
-            return {
-                **_answered(answer),
-                "evidence": list(section.evidence_lines),
-                "subject": section.subject,
-                # The ladder already retried on a low subject score, as the page says.
-                "subject_warning": None,
-                "ladder": {
-                    "supervisor": supervisor,
-                    "shape": climbed.shape,
-                    "outcome": climbed.outcome,
-                    "attempts": [
-                        {
-                            "strategy": attempt.strategy, "verdict": attempt.verdict,
-                            "passages": attempt.passages, "verified": attempt.verified,
-                            "rejected": attempt.rejected,
-                            "closeness": None if attempt.closeness is None else round(attempt.closeness, 3),
-                            "error": attempt.error,
-                        }
-                        for attempt in climbed.attempts
-                    ],
-                },
-            }
-        progress.note("searching the corpus")
-        # Scoped to one paper, every passage may come from it, as in the other front ends.
-        per_paper = None if scope else config.ASK_MAX_PER_PAPER
-        parts: list[str] = []
-        if strategy == "plan":
-            answer, parts, matches = research(
-                corpus, embedder, completion, completion.complete_text, question,
-                passages=config.ASK_PASSAGES, max_per_paper=per_paper, arxiv_id=scope,
-                **default_search_options(),
-            )
-        else:
-            matches = hybrid_search(
-                corpus, embedder, question, limit=config.ASK_PASSAGES, arxiv_id=scope,
-                max_per_paper=per_paper, **default_search_options(),
-            )
-            answer = answer_from_matches(corpus, completion, question, matches)
-        run.record(passages=len(matches), papers=len({m.chunk.arxiv_id for m in matches}),
-                   citations=len(answer.citations), rejected=len(answer.rejected),
-                   declined=answer.declined)
-        subject = closeness = None
-        if matches:
-            # Asked what the passages discuss, never whether they are relevant.
-            subject, closeness = subject_check(completion, embedder, question, matches)
+    flags = [*([f"--{strategy}"] if strategy in ("plan", "deep") else []), *(["--arxiv-id", scope] if scope else [])]
+    settings = ask_settings(build_parser().parse_args(_command(backend, "ask", *flags)))
+    if scope:
+        settings["max_per_paper"] = None
+    scoped = ScopedCorpus(corpus)
+    deps = ask_graph.ask_deps(settings, scoped, embedder, Watched(backend.completion(), progress))
+    with record_run(corpus, "ask", **backend.ledger, passages=settings["passages"], strategy=strategy) as run:
+        outcome = runner.run(question, deps)
+        answer, matches = outcome.answer, ask_graph.shown_passages(scoped, outcome)
+        declined = outcome.status == ABSTAINED or bool(answer and answer.declined)
+        run.record(status=outcome.status, attempts=len(outcome.state.get("drafts", [])), calls=outcome.cost.calls,
+                   passages=len(matches), papers=len({m.chunk.arxiv_id for m in matches}),
+                   citations=len(answer.citations) if answer else 0,
+                   rejected=len(answer.rejected) if answer else 0, declined=declined)
+        if outcome.error is not None:
+            raise outcome.error  # as v1's job failed, and as the command fails
+        subject, closeness = outcome.state.get("subject"), outcome.state.get("closeness")
         evidence = describe_evidence(corpus, question, matches, subject=subject, closeness=closeness)
     warned = subject is not None and closeness is not None and closeness < config.SUBJECT_WARN_BELOW
     return {
-        **_answered(answer),
-        "evidence": evidence.lines(),
+        "status": outcome.status,
+        "mark": marking(outcome.status),
+        "reason": outcome.reason,
+        **(_answered(answer) if answer is not None else _unanswered(question)),
+        "declined": declined,
+        "evidence": evidence.lines(answered=answer is not None),
         "subject": subject,
         "subject_warning": (
             f"These passages are about: {subject}, which may not be what was asked "
             f"({closeness:.2f} similarity)." if warned else None
         ),
-        "parts": parts if len(parts) > 1 else None,
         "passages": [
             {
                 "chunk_id": match.chunk.chunk_id,
@@ -602,58 +559,79 @@ def _ask(
             }
             for match in matches
         ],
-    }
+        "team": runner.team_line(outcome),
+    }, runner.spent_line(outcome.cost)
 
 
 def _report(
-    corpus: CorpusStore,
-    embedder: Any,
-    completion: Any,
-    caller: Any,
-    inputs: dict[str, Any],
-    progress: Progress,
-    ledger: dict[str, Any],
-) -> dict[str, Any]:
-    """`verbatim report`, with --agents and --supervisor if asked, at its default passages per section."""
-    topic, sections, agents = inputs["topic"], inputs["sections"], inputs["agents"]
-    supervisor = inputs["supervisor"]
-    with record_run(
-        corpus, "report", **ledger, sections=sections, agents=agents, supervisor=supervisor
-    ) as run:
-        built, climbed = orchestrate(
-            corpus, embedder, completion, completion.complete_text, topic,
-            caller=caller,
-            max_sections=sections,
-            per_section=6,
-            max_per_paper=2,
-            ladder=None if agents else ("hybrid",),
-            on_section=lambda heading, done, total: progress.enter(f"section {done} of {total} ({heading})"),
-            supervisor=supervisor,
-        )
-        run.record(
-            sections=len(built.sections),
-            citations=sum(len(s.answer.citations) for s in built.sections),
-            rejected=sum(len(s.answer.rejected) for s in built.sections),
-            declined=sum(1 for s in built.sections if s.answer.declined),
-            escalations=climbed.escalations if agents else 0,
-        )
+    corpus: CorpusStore, embedder: Any, backend: Backend, inputs: dict[str, Any], progress: Progress
+) -> tuple[dict[str, Any], str]:
+    """`verbatim report` through v2, with --agents if asked: the command's own
+    settings, each section's start the job's stage, where a cancel stops it too,
+    and how the review and each section ended (I2)."""
+    from verbatim.agents import report_graph, runner
+    from verbatim.agents.contract import ABSTAINED, marking
+    from verbatim.agents.scoped import ScopedCorpus
+    from verbatim.cli import build_parser, report_settings
+
+    topic = inputs["topic"]
+    flags = ["--sections", str(inputs["sections"]), *(["--agents"] if inputs["agents"] else [])]
+    settings = report_settings(build_parser().parse_args(_command(backend, "report", *flags)))
+    planned: list[str] = []
+
+    def told(event: str, data: dict[str, Any]) -> None:
+        if event == "planned":
+            planned[:] = data["sections"]
+        elif event == "working":
+            progress.enter(f"section {data['index'] + 1} of {len(planned)} ({data['heading']})")
+
+    deps = report_graph.report_deps(settings, ScopedCorpus(corpus), embedder, Watched(backend.completion(), progress),
+                                    lambda index: Watched(backend.completion(), progress), progress=told)
+    with record_run(corpus, "report", **backend.ledger, sections=settings["sections"],
+                    agents=settings["agents"]) as run:
+        outcome = runner.run(topic, deps)
+        shown = outcome.sections
+        run.record(status=outcome.status, sections=len(shown),
+                   citations=sum(len(section.answer.citations) for section in shown if section.answer),
+                   rejected=sum(len(section.answer.rejected) for section in shown if section.answer),
+                   declined=sum(_declined(section, ABSTAINED) for section in shown),
+                   escalations=sum(bool(section.round) for section in outcome.state.get("sections", [])),
+                   calls=outcome.cost.calls)
+        if outcome.error is not None:
+            raise outcome.error  # as v1's job failed, and as the command fails
+        mark = marking(outcome.status)
+        document = render_markdown(report_graph.as_report(outcome, corpus), ledger=report_graph.ReportTrace(outcome))
+    lead = f"[{mark}] {outcome.reason}".rstrip() if mark else ""
     return {
-        "topic": built.topic,
-        # Only a review with agents climbs a ladder.
-        "supervisor": supervisor if agents else None,
-        # The trace is appended only with --agents, as the command does.
-        "markdown": render_markdown(built, ledger=climbed if agents else None),
+        "topic": topic,
+        "status": outcome.status,
+        "mark": mark,
+        "reason": outcome.reason,
+        "markdown": f"{lead}\n\n{document}" if lead else document,
         "sections": [
             {
                 "heading": section.heading,
-                "citations": len(section.answer.citations),
-                "rejected": len(section.answer.rejected),
-                "declined": section.answer.declined,
-                "outcome": entry.outcome,
+                "status": section.status,
+                "round": section.round + 1,
+                "citations": len(section.answer.citations) if section.answer else 0,
+                "rejected": len(section.answer.rejected) if section.answer else 0,
+                "declined": _declined(section, ABSTAINED),
             }
-            for section, entry in zip(built.sections, climbed.sections, strict=True)
+            for section in shown
         ],
-    }
+        "team": runner.team_line(outcome),
+    }, runner.spent_line(outcome.cost)
+
+
+def _declined(section: Any, abstained: str) -> bool:
+    """A section that gives no answer: none written, v1's decline, or abstained."""
+    return section.answer is None or section.answer.declined or section.status == abstained
+
+
+def _unanswered(question: str) -> dict[str, Any]:
+    """What a client reads of a run that shows no answer: the fields `_answered` gives, empty."""
+    return {"question": question, "answer": None, "citations": [], "references": "", "rejected": [],
+            "quotation_problems": []}
 
 
 def _answered(answer: Answer) -> dict[str, Any]:
