@@ -232,6 +232,11 @@ leave it - which one you use is your choice, visible in `OLLAMA_MODEL`.
 - **It can answer a question the corpus cannot answer.** Every quote is real,
   but a real quote does not prove the passage answers the question. The line
   saying what the passages are about is there so you can judge.
+- **On a local model, an answer takes a minute or more.** On gemma4:e4b-mlx over
+  the full corpus, a plain answer took a median of 73 s (one in ten over three
+  minutes), against v1's 67 s; `team` about ten minutes; and a four-section
+  review three to eight minutes. A cloud model is faster, but the passages
+  leave your machine.
 - **Scanned PDFs yield nothing.** There is no OCR.
 - **A corpus built by `sync` starts as a slice of recent papers.** `grow` adds
   the older work it cites.

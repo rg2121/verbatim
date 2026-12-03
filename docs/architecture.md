@@ -155,9 +155,10 @@ Passages go to a model through **Ollama**, the only backend - no API key, no
 second client. A local model keeps the corpus on the machine; a model whose
 name ends `-cloud` sends each prompt's passages to Ollama's servers. The choice
 is the user's, visible in `OLLAMA_MODEL`; left unset, only a local model is
-picked. A role can run on a model of its own (`OLLAMA_MODEL_WRITER`, `_PLANNER`,
-`_DESCRIBER`, `_REFLECTOR`), so a combination is measured like any other arm;
-each kind of call goes to its role, and roles left empty share one client. The model replies in a flat `ANSWER:` / `CITE` line protocol, because
+picked. A role can run on a model of its own (`OLLAMA_MODEL_WRITER`, `_LEAD`,
+`_VERIFIER` and so on, one per role), so a combination is measured like any
+other arm; each kind of call goes to its role, and roles left empty share one
+client. The model replies in a flat `ANSWER:` / `CITE` line protocol, because
 JSON output and tool calling were unreliable on realistic prompts.
 
 **Every citation is then verified**: the quoted words must appear in the
@@ -187,10 +188,12 @@ replaces it only if it still cites every passage the draft cited, has fewer
 problems, and adds no unbacked sentence: a marked one with under half of its
 content words in the passages it cites (`critique.py`). Shared words cannot prove
 that a passage backs a sentence, but too few of them show that it does not. A
-draft that cites nothing is an abstention and is never sent back. Training
-examples and the gap falsifier take first drafts only, since for them a repair
-would turn a failure into a result. It is on because it passed its rule on
-questions kept back for it ([findings](findings.md#answers)).
+draft that cites nothing - not even a quote that failed its check - is an
+abstention (`reflection.abstains`) and is never sent back; returned, it ends the
+run `abstained`, still shown. Training examples and the gap falsifier take first
+drafts only, since for them a repair would turn a failure into a result. It is
+on because it passed its rule on questions kept back for it
+([findings](findings.md#answers)).
 
 For that second problem the system **reports rather than judges**. Asking a
 model whether passages support an answer was measured seven ways and failed
@@ -207,63 +210,67 @@ does it clip?") into a question that stands alone, before retrieval. It never
 reaches the model that writes the answer, because prose from an earlier turn
 cannot be checked against any paper.
 
-## The ladder
+## The team
 
-`ask --deep`, `report --agents` and the page's "try harder" route a question by
-its shape to a ladder of retrieval strategies, write an answer, judge it by
-numbers alone, and retry with the *next* strategy when it fails. The supervisor
-is code, not a model.
+Every answer, review and gap search runs through one of three LangGraph graphs
+(`agents/`), entered through one function, `runner.run`, or `runner.stream` for
+a front end that shows a run as it goes. The agents are models; everything that
+decides what is true is code.
 
-| role | kind | does |
-|---|---|---|
-| planner | model | writes a review's section questions |
-| router | code | question shape → ladder (definitional, comparison, recency, open) |
-| retriever | code; the last rung is a tool-choosing agent | `hybrid`, `compare`, `titles`, `agent` |
-| writer | model | the verified-citation path above, unchanged |
-| verifier | code | accept if a citation verified and the passages are on-subject |
-| supervisor | code | ledger, retries, budget, assembly |
+- **`ask`** (`ask_graph.py`): an opening search, then a **Lead** that queues
+  steps - a researcher's search, a skeptic's test of a claim, the writer, the
+  verifier - from facts code renders, never from its own reading of a passage.
+  A plain ask takes v1's moves by code: the writer goes first, a draft in which
+  v1's check finds nothing to repair is returned at once, and a flagged one goes
+  back once, after the verifier says what to do with each failed citation. So a
+  plain ask makes v1's two calls, and the Lead decides only what v1 had no rule
+  for. `--plan` tells the Lead to split the question, `--deep` gives it a larger
+  budget, and `team` both, with a skeptic on what most needs testing.
+- **`report`** (`report_graph.py`): the Editor's plan is v1's own call; each
+  section is a plain ask of its heading, one at a time, each a step of its own,
+  or `--workers` at once. A section that ends incomplete goes back once on the
+  larger budget, and `--critic` sends back one whose passages miss a subject of
+  its heading. Which round a review shows is decided by rank, never by which
+  ended last.
+- **`gaps`** (`gaps_graph.py`): v1's Prospector names absences, and a Falsifier
+  for each tries to refute one with a verified quote, one gap a step. The verdict
+  is code's, and only one its evidence makes legal: refuted needs a citation that
+  passed, stands needs the effort floor.
 
-A retry is never the same retrieval twice, the best attempt is kept rather than
-the last, and a rung that errors is recorded and passed over. A section nothing
-could support is a **gap** - a claim about the corpus - while one whose
-machinery fell over is a **failure**, which says nothing about the corpus. A
-recency question is answered from the catalogue on the agent rung: the rows
-are the answer, so nothing is generated or needs verifying. Every attempt goes
-into a ledger printed with the review, including which tools the agent called,
-which papers it stood on and what it cost; a budget caps a run by tokens,
-seconds or attempts. `--supervisor langgraph` runs the same ladder as a
-LangGraph state machine, sharing every role and the data types in
-`contracts.py`, so only the control flow differs; the MCP `ask` and `report`
-jobs take the same choice.
+A contract (`contract.py`, I1 to I11 in the plan) bounds every agent: a run ends
+in one of five states - `complete`, `abstained`, `budget_exhausted`,
+`incomplete_protocol_failure`, `error` - and every front end says first when it
+is not complete; only a citation whose check passed is shown as verified;
+verified text is never reworded; every model call is a step in a ledger, counted
+once across every session of a run; and a hidden paper reaches no agent
+(`ScopedCorpus`, an allow-list). Replies use the same flat line protocol as the
+writer, read by code, and a reply that cannot be read is sent back once.
 
-Three designs around it are off by default, each with its measurement in
-[findings.md](findings.md):
+A run with a checkpoint file can be stopped and resumed. The CLI keeps one for
+`ask`, `report` and `gaps` (`--resume`, `--stopped`, `--discard`): a call made in
+a node that never finished is kept on a stop or a failure and charged to the run
+when it goes on, and a run is checkpointed step by step, so a kill loses only
+the step under way. A streamed run gives each thread that reads the corpus a
+connection of its own, since LangGraph runs its nodes on a pool.
 
-- **The critic** (`--critic`) describes rather than judges: it counts sentences
-  with no citation marker, and lets a model list what the *question* is about,
-  dropping any subject a passage actually contains. Measured, escalating on it
-  made answers worse.
-- **`team`** puts workers around a shared evidence board: they append typed
-  records, and code reads the board for what is missing to decide who runs
-  next. The board lives for one run; persisting it waits for a run long enough
-  to resume, workers that run asynchronously, or an audit the run counts
-  cannot answer.
-- **`gaps`** sets a Prospector that asserts an absence against a Falsifier
-  rewarded for refuting it with a verified quote, with an effort floor deciding
-  whether a failure to refute counts.
+Measured on the development set, a plain ask matched v1's procedure call for
+call; whether the agents are at least as good as v1's rules is decided by an
+evaluation pre-registered before v2 existed, run once on held-out sets, with a
+fallback written in advance if they are not ([findings](findings.md)).
 
 ## Front ends
 
-The CLI, a FastAPI page (`serve`) and an MCP server (`mcp`) share one
-retrieval and answering path, so their behaviour cannot drift; the defaults
-each passes are tested too. The page streams: first what was retrieved, then
-the draft as the model writes it, then the verified answer that replaces it -
-streaming changes when text is shown, never what is accepted. Over MCP, `ask`
-and `report` are jobs rather than calls, since a ten-minute blocking call is a
-worse version of the streaming route and some clients give up after a minute:
-the call returns a job id and `get_job` waits a while for the result. The server
-binds to loopback, and the corpus is never served to a network unless someone
-says so.
+The CLI, a FastAPI page (`serve`) and an MCP server (`mcp`) run the same graphs
+with the commands' own settings, so their behaviour cannot drift; the defaults
+each passes are tested too. The page streams the graph's own events: each step
+as the team takes it, then how the run ended - said first when it is not
+complete - and the answer as shown; a review shows each section in the round it
+keeps, never one a later round replaced. Over MCP, `ask` and `report` are jobs
+rather than calls, since a ten-minute blocking call is a worse version of the
+streaming route and some clients give up after a minute: the call returns a job
+id and `get_job` waits a while for the result, which carries the run's status.
+The server binds to loopback, and the corpus is never served to a network unless
+someone says so.
 
 Over MCP the client's model writes the answer, so the quote check cannot run by
 itself as it does in `ask`. `verify_citations` offers the same check, through
@@ -293,9 +300,9 @@ Jobs run one at a time on their own thread and corpus connection, so searches
 still answer, and each job writes the ledger row its command would. A job is
 also a row in the call log's database, result included, because a client may
 run two copies of the server and either may be asked; one whose process has
-gone is reported lost rather than running. Each model call first checks whether
-the job was cancelled; the check raises a BaseException, so that no fallback in
-the pipeline can absorb it. Before queueing, every job asks Ollama what it
+gone is reported lost rather than running. Each model call, every agent's
+included, first checks whether the job was cancelled; the check raises a
+BaseException, so that no fallback in the pipeline can absorb it. Before queueing, every job asks Ollama what it
 holds: a cloud model is refused unless the server was started with
 `--allow-cloud`, since the question and the passages would leave the machine, and
 a stopped Ollama is reported at once rather than after a minute of retries.
@@ -319,8 +326,10 @@ final check reports a leak as a fault rather than a rejection.
 
 ## Testing
 
-The suite runs offline in seconds with no network, no Ollama and no API key:
-every backend sits behind a protocol (`Embedder`, `Completion`, `VectorIndex`,
-`ToolCaller`) and tests inject stand-ins. The web page's script runs in node
-against a stand-in DOM where node is installed. CI adds a retrieval regression
-gate over the committed sample and a container build.
+The suite runs offline in under a minute with no network, no Ollama and no API
+key: every backend sits behind a protocol (`Embedder`, `Completion`,
+`VectorIndex`) and tests inject stand-ins; the agents run on scripted models
+that answer in call order. The web page's script runs in node against a
+stand-in DOM where node is installed. CI lints (ruff), type-checks the agents
+(mypy), runs the suite, and adds a retrieval regression gate over the committed
+sample and a container build.

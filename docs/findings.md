@@ -705,6 +705,59 @@ and cannot be judged on this key: every case is answered by the paper the
 opening turn found. Follow-ups whose answer is in a different paper, and
 conversations longer than two turns, are unmeasured.
 
+## v2: the team on LangGraph
+
+v2 replaced v1's loops (the ladder, the team board, the plan split and the
+tool-choosing agent) with three LangGraph graphs: a Lead with specialists for
+`ask` and `team`, an Editor for `report`, and a Prospector with Falsifiers for
+`gaps`, under a contract that keeps every decision about truth in code. Whether
+it is at least as good as v1 is decided by an evaluation pre-registered before
+v2 existed and run once on held-out sets. **That evaluation has not run yet**;
+everything below is development data (60 dev questions, the full corpus, local
+gemma4:e4b-mlx).
+
+**Agents lost wherever they decided what v1 decides by rule.**
+
+| dev pilot | P2 v1 / v2 | P3 v1 / v2 | calls | protocol failures |
+|---|---|---|---|---|
+| 1: the Lead decides every step | 0.933 / 0.683 | 0.933 / 0.800 | | |
+| 2: code takes v1's two moves | 0.917 / 0.900 | 0.900 / 0.883 | 1.5x | |
+| 3: the Lead's remaining choices cut | 0.917 / 0.783 | 0.917 / 0.850 | | 5 of 60 |
+| 4 | 0.900 / 0.867 | 0.933 / 0.900 | 1.50x | 2 of 60 |
+| 5: code takes the first turn too | 0.883 / 0.817 | 0.917 / 0.933 | 1.00x | 0 of 60 |
+
+In the first pilot the Lead abstained after clean drafts and rarely repaired a
+flagged one. So code now makes v1's two moves in a plain ask - return a draft in
+which v1's check finds nothing to repair, send a flagged one back once - and the
+Lead decides only what v1 had no rule for. By the fifth pilot it decided nothing
+in 60 runs: the writer's prompts were v1's, token for token, and the remaining P2
+gap (8 questions against 4, p = 0.39) is noise between identical procedures,
+which 60 questions cannot settle and the test sets are sized to. Latency was
+1.10x v1's (medians 73 s against 67 s).
+
+On the other workloads: `team` completed all 9 dev pairs in both arms, with
+17 calls to v1's 9 and about the same time; on 2 dev review topics every claim
+sentence v2 wrote was verified (27 of 27, against v1's 28 of 31) in 0.71x the
+time; and on 10 dev claims both arms refuted every planted gap, while with the
+planted paper hidden v2 refuted 3 claims falsely against v1's 6.
+
+**Two silent failures, found by review and by measurement, both fixed:**
+
+- A model call made in a step that failed or was interrupted reached no
+  checkpoint, so a resumed run under-counted its cost and could overrun its
+  budget. Such calls are now kept when a run stops and charged when it goes on.
+- LangGraph runs a step's branches and saves their results on the same thread
+  pool. With one worker, a finished branch's result waited behind the branches
+  still to run, so a killed `gaps` run, or a one-worker report, lost everything
+  it had finished. Each branch is now a step of its own when they run one at a
+  time; a real kill then lost only the one under way.
+
+**v2 is larger, not smaller.** `agents/` is 2,996 lines of code (4,520 in all)
+against the 1,220 (1,585) of the v1 loops it replaced, missing the plan's target
+of no larger. The largest parts are the answer graph (528 lines), reading and
+checking the agents' replies (`protocol.py` and `contract.py`, 551), and running,
+checkpointing and resuming (`runtime.py` and `runner.py`, 443).
+
 ## What went wrong silently
 
 Each of these ran for weeks without raising an error, and most hid behind a
