@@ -26,6 +26,7 @@ from verbatim.agents.report_graph import (
     ReportDeps,
     ReportTrace,
     SectionBrief,
+    build_report,
     as_report,
     recheck,
     report_deps,
@@ -299,6 +300,41 @@ def test_the_report_shows_no_quote_its_passage_no_longer_holds(store) -> None:
 # -- the review: code's one send-back, and I10's choice of round (M5b) -------------------
 
 
+def test_one_worker_writes_the_same_report_as_two_each_section_in_a_step_of_its_own(store) -> None:
+    plan = f"{PLAN}\nWhich data was the model trained on?"
+    one, two = (report(store, Model(plan), [*clean(store), Model(*drafts(store)[0])], workers=workers)
+                for workers in (1, 2))
+    # The same sections, steps and trace; only where the sections ran differs.
+    assert without_times(one)[1:] == without_times(two)[1:] and len(one.sections) == 3
+    assert [step.name for step in one.ledger] == [step.name for step in two.ledger]
+    assert ReportTrace(one).render_markdown() == ReportTrace(two).render_markdown()
+    ran = [sorted({step.key[0] for step in outcome.ledger if step.key[1] == "section_team"}) for outcome in (one, two)]
+    assert ran == [[2, 3, 4], [2]]  # one after the other, a step each; or all at once, in one
+
+
+def test_with_one_worker_each_section_is_saved_when_written_so_a_kill_loses_only_the_one_being_written(
+        store, tmp_path: Path) -> None:
+    # A kill runs no handler: what survives it is what the checkpoint file holds when it comes.
+    path, seen = tmp_path / "checkpoints.db", []
+
+    class Watched(Model):
+        """A section's model that, at its writer's call, reads the file as the next process would."""
+
+        def complete(self, system: str, user: str, schema: dict) -> Any:
+            with checkpoints(path) as other:
+                values = build_report(other).get_state({"configurable": {"thread_id": "r"}}).values
+            seen.append([(item.index, item.round, item.status) for item in values.get("sections", [])])
+            return super().complete(system, user, schema)
+
+    (subject, written), (other, dropout) = drafts(store)
+    with checkpoints(path) as saver:
+        outcome = report(store, Model(PLAN), [Model(subject, written), Watched(other, dropout)], saver=saver,
+                         thread_id="r")
+    assert outcome.status == COMPLETE
+    # While the second section was being written, the first was on disk already.
+    assert seen == [[(0, 0, COMPLETE)]]
+
+
 def unreadable(store) -> Model:
     """A section whose writer declines and whose Lead cannot reply in the format,
     twice, so it ends incomplete (protocol); then, sent back, it is written."""
@@ -455,6 +491,26 @@ def test_with_the_critic_a_section_whose_passages_miss_a_subject_goes_back_to_re
     assert [kind for kind, _, _ in first.calls] == ["judge", "complete", "judge", "text", "complete"]
     assert "ASKED OF YOU: The opening passages mention none of: quantum gravity." in first.calls[3][2]
     assert [step.name for step in outcome.ledger].count("critic") == 2 and outcome.status == COMPLETE
+
+
+def test_a_section_whose_answer_cites_nothing_is_abstained_and_the_report_still_complete(store) -> None:
+    sections = [clean(store)[0], Model("Regularisation", DECLINED, "FINAL: 1")]
+    outcome = report(store, Model(PLAN), sections)
+    assert [(item.status, item.answer.text) for item in outcome.sections] == [
+        (COMPLETE, f"{GOOD} [1]."), (ABSTAINED, "The passages do not say.")]
+    assert (outcome.status, outcome.reason) == (COMPLETE, "")
+
+
+def test_with_the_critic_a_section_that_cites_nothing_is_read_as_v1s_critic_reads_it(store) -> None:
+    # Abstained, by v1's own definition, it is still a section v1's critic read: a subject no
+    # passage mentions sends it back to research it, as it would send back a complete one.
+    (subject, written), (other, dropout) = drafts(store)
+    editor = Model(PLAN, "quantum gravity", "dropout")
+    first = Model(subject, DECLINED, "FINAL: 1", subject, "NEXT: writer", written)
+    outcome = asked(store, editor, [first, Model(other, dropout)], critic=True)
+    assert [(item.index, item.round, item.status) for item in outcome.state["sections"]] == [
+        (0, 0, ABSTAINED), (0, 1, COMPLETE), (1, 0, COMPLETE)]
+    assert outcome.state["sections"][0].uncovered == ("quantum gravity",)
 
 
 # -- what the front ends read: progress, stopped reports, and how a report was made -----

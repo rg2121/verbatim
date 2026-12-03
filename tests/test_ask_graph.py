@@ -179,6 +179,27 @@ def test_a_revision_that_loses_a_verified_passage_cannot_be_returned(store) -> N
     assert "loses the verified citation" in model.calls[-1][2]  # the refusal went back to the Lead
 
 
+# -- v1's decline: an attempt returned that cites nothing (outside review, finding 2) ------
+
+
+def test_a_returned_attempt_that_cites_nothing_ends_the_run_abstained_and_is_still_shown(store) -> None:
+    # v1's own decline (reflection.abstains): no citation, not even one that failed its check.
+    model = Model("Machine translation results", "NEXT: writer", cite("The passages do not say."), "FINAL: 1")
+    outcome = ask(store, model)
+    assert (outcome.status, outcome.reason, outcome.returned) == (ABSTAINED, "the answer cites no passage", 1)
+    assert outcome.answer.text == "The passages do not say." and outcome.answer.citations == []
+
+
+def test_an_answer_whose_citations_all_failed_is_shown_unverified_and_is_not_a_decline(store) -> None:
+    unverified = cite("Dropout was applied to every sub-layer [1].",
+                      (1, chunk_of(store, FIRST), "words that are in no passage"))
+    model = Model("Machine translation results", "NEXT: writer", unverified, "ACTION: [1] drop\nNEXT: done",
+                  "FINAL: 1")
+    outcome = ask(store, model)
+    assert outcome.status == COMPLETE and outcome.answer.citations == outcome.answer.rejected == []
+    assert outcome.answer.text == "Dropout was applied to every sub-layer [unverified]."
+
+
 def test_a_dropped_citation_is_shown_unverified_never_verified(store) -> None:
     model = Model("Machine translation results", "NEXT: writer", failed_draft(store),
                   "ACTION: [2] drop\nNEXT: done", "FINAL: 1")
@@ -1247,7 +1268,7 @@ def test_code_sends_a_plain_ask_to_the_writer_before_the_lead_is_asked(store) ->
     model = Model("Machine translation results", declined, "NEXT: researcher\nBRIEF: more on BLEU",
                   "DONE: nothing more", "FINAL: 1")
     outcome = ask(store, model, plain=True)
-    assert outcome.status == COMPLETE and outcome.returned == 1
+    assert outcome.status == ABSTAINED and outcome.returned == 1  # it returns attempt 1, which cites nothing
     assert "STEPS YOU CAN QUEUE: researcher, skeptic, writer, verifier\n" in model.calls[2][2]
     assert [s.name for s in outcome.ledger if s.kind == "model"] == [
         "describer", "writer", "lead", "researcher", "lead"]

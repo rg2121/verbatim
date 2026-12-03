@@ -114,7 +114,8 @@ def test_the_record_keeps_each_lead_reply_refused_and_why(corpus: Path, worker) 
     # ask's first turn, so here the Lead is asked after a draft that declines.)
     record = answer(worker, Named("Machine translation results", DECLINED, "The writer should go first.",
                                   "FINAL: 1"))
-    assert record["status"] == "complete" and record["decisions"] == ["FINAL: 1"]
+    # It returns the attempt that declined, which cites nothing: v1's decline.
+    assert record["status"] == "abstained" and record["decisions"] == ["FINAL: 1"]
     [refused] = record["refused"]
     assert (refused["decision"], refused["reply"]) == (0, "The writer should go first.")
     assert "exactly one decision line" in refused["why"]  # the parser's reason
@@ -189,24 +190,25 @@ def test_each_attempt_at_a_case_is_a_run_of_its_own(corpus: Path, worker) -> Non
     assert first["status"] == again["status"] == "abstained"
 
 
-@pytest.mark.parametrize(("replies", "budget", "decisions", "inspect"), [
+@pytest.mark.parametrize(("replies", "budget", "decisions", "inspect", "status"), [
     # An INSPECT with an attempt on the board, followed by returning it. (Code writes a plain
-    # ask's first draft and returns a clean one, so the attempt here declines.)
+    # ask's first draft and returns a clean one, so the attempt here declines: returned, the
+    # run abstains.)
     (("DECLINE", "INSPECT: {first}", "FINAL: 1"), None,
-     ["INSPECT: 1", "FINAL: 1"], {"all": 1, "used": 1, "not_accept_after": 0}),
+     ["INSPECT: 1", "FINAL: 1"], {"all": 1, "used": 1, "not_accept_after": 0}, "abstained"),
     # Followed by another attempt: looking changed course.
     (("DECLINE", "INSPECT: {first}", "NEXT: writer", "DRAFT"), None,
-     ["INSPECT: 1", "NEXT: writer"], {"all": 1, "used": 1, "not_accept_after": 1}),
+     ["INSPECT: 1", "NEXT: writer"], {"all": 1, "used": 1, "not_accept_after": 1}, "complete"),
     # Before the first attempt (the writer's answer could not be read) nothing can be
     # returned, so it cannot show either way.
     (("UNREADABLE", "UNREADABLE", "INSPECT: {first}", "NEXT: writer\nPASSAGES: {first}", "DRAFT"), None,
-     ["INSPECT: 1", "NEXT: writer (PASSAGES: 1)"], {"all": 1, "used": 0, "not_accept_after": 0}),
+     ["INSPECT: 1", "NEXT: writer (PASSAGES: 1)"], {"all": 1, "used": 0, "not_accept_after": 0}, "complete"),
     # The run's last decision: nothing follows it.
     (("DECLINE", "INSPECT: {first}"), Budget(max_calls=3, max_attempts=3),
-     ["INSPECT: 1"], {"all": 1, "used": 0, "not_accept_after": 0}),
+     ["INSPECT: 1"], {"all": 1, "used": 0, "not_accept_after": 0}, "budget_exhausted"),
 ])
 def test_inspect_is_counted_with_whether_anything_but_accepting_followed(corpus: Path, worker, monkeypatch, replies,
-                                                                       budget, decisions, inspect) -> None:
+                                                                       budget, decisions, inspect, status) -> None:
     if budget is not None:
         monkeypatch.setattr(ask_graph, "ASK_BUDGET", budget)
     first = chunk_of(corpus, FIRST)
@@ -214,7 +216,7 @@ def test_inspect_is_counted_with_whether_anything_but_accepting_followed(corpus:
               "UNREADABLE": FormatError("no", "an answer")}
     script = [drafts.get(reply) or reply.format(first=first) for reply in replies]
     record = answer(worker, Named("Machine translation results", *script))
-    assert record["status"] == ("complete" if budget is None else "budget_exhausted")
+    assert record["status"] == status
     assert record["decisions"] == decisions and record["inspect"] == inspect
 
 

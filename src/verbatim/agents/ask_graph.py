@@ -113,7 +113,7 @@ from verbatim.agents.state import (
 from verbatim.answers import Answer, subject_check
 from verbatim.contracts import Budget
 from verbatim.corpus import ChunkMatch
-from verbatim.reflection import passage_texts
+from verbatim.reflection import abstains, passage_texts
 from verbatim.retrieval import default_search_options, question_shape
 
 if TYPE_CHECKING:
@@ -623,7 +623,14 @@ def _capped(share: Allowance) -> Allowance:
     return replace(share, calls=RESEARCH_CALLS if share.calls is None else min(share.calls, RESEARCH_CALLS))
 
 
+CITES_NOTHING = "the answer cites no passage"  # why a returned attempt that abstains ends the run abstained
+
+
 def finalize(state: AskState, runtime: Runtime[Deps]) -> dict[str, Any]:
+    """What the run shows, by its terminal state (I2): the attempt returned, or the
+    best by rank when it ran out or its Lead could not be read; none when it failed
+    or the Lead abstained. A returned attempt that cites nothing is v1's decline
+    (reflection.abstains): the run ends abstained, the attempt still shown."""
     deps = runtime.context
     status = state["status"]
     drafts = {draft.number: draft for draft in state.get("drafts", [])}
@@ -639,6 +646,9 @@ def finalize(state: AskState, runtime: Runtime[Deps]) -> dict[str, Any]:
         answer = _shown(deps.scope, draft, state.get("citations", []))
         update.update(result=answer, shown=tally(answer, passage_texts(
             passages_for(deps.scope, draft.brief.passage_ids))))
+        if status == COMPLETE and abstains(answer):  # v1's decline: shown as v1 shows it, but not as an answer
+            status = ABSTAINED
+            update.update(status=status, reason=CITES_NOTHING)
     get_stream_writer()({"event": "finished", "status": status, "attempt": returned})
     return update
 

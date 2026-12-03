@@ -1,6 +1,6 @@
 """The report graph, v2's `report`, in LangGraph.
 
-    editor -> section_team, one for each section, at once -> review -> (section_team ->) finalize
+    editor -> section_team, one for each section -> review -> (section_team ->) finalize
 
 - editor (code): v1's report plan, v1's own call (report.plan_sections).
 - section_team: a plain ask of the section's heading through the answer graph,
@@ -16,6 +16,13 @@ the Editor's plan is v1's own call, and each section is a plain ask, as v1's rep
 writes a section from its own search. A report is shown as v1 shows one: as_report
 makes the run v1's Report, for v1's render_markdown, and ReportTrace says how it was
 made.
+
+With one worker (--workers 1, the default), a round's sections are written one at a
+time, each a step of its own: each sends the next when it is written, so it is
+checkpointed before the next is begun, and a run stopped in any way, a kill too, loses
+only the section being written. With more, they run at once, as branches of one step;
+then a kill can also lose sections written but not yet saved, since LangGraph saves a
+branch's writes on the pool that runs the branches, which --workers sizes.
 """
 
 from __future__ import annotations
@@ -154,13 +161,25 @@ class ReportState(TypedDict, total=False):
 class SectionBrief(TypedDict):
     """What the Editor or the review sends a section: plain values and a record,
     never a tuple. `instructions` are what its Lead is asked, which has it asked
-    first (report --critic)."""
+    first (report --critic). `then` are the round's sections to write after it,
+    one at a time, each sent by the one before (--workers 1); none when they run
+    at once."""
 
     index: int
     heading: str
     round: int
     allowance: Allowance
     instructions: list[str]
+    then: list[SectionBrief]
+
+
+def _send(deps: ReportDeps, briefs: Sequence[SectionBrief]) -> list[Send]:
+    """A round's sections: all at once, with more than one worker; with one, the
+    first, carrying the rest, so each is a step of its own (section_team)."""
+    if deps.workers > 1:
+        return [Send("section_team", brief) for brief in briefs]
+    first, *rest = briefs
+    return [Send("section_team", {**first, "then": rest})]
 
 
 def editor(state: ReportState, runtime: Runtime[ReportDeps]) -> Command:
@@ -180,19 +199,20 @@ def editor(state: ReportState, runtime: Runtime[ReportDeps]) -> Command:
     if not sent:
         return Command(goto="finalize", update={"plan": plan, "ledger": meter.steps})
     allowances = shares(deps.budget, [*ledger, *meter.steps], len(sent))
-    return Command(goto=[Send("section_team", SectionBrief(index=index, heading=heading, round=0, allowance=share,
-                                                           instructions=[]))
-                         for index, (heading, share) in enumerate(zip(sent, allowances, strict=True))],
+    return Command(goto=_send(deps, [SectionBrief(index=index, heading=heading, round=0, allowance=share,
+                                                  instructions=[], then=[])
+                                     for index, (heading, share) in enumerate(zip(sent, allowances, strict=True))]),
                    update={"plan": plan, "ledger": meter.steps})
 
 
-def section_team(state: SectionBrief, runtime: Runtime[ReportDeps]) -> dict[str, Any]:
+def section_team(state: SectionBrief, runtime: Runtime[ReportDeps]) -> Command:
     """One section: a plain ask of its heading through the answer graph, through a
     connection of its own, since it may run on another thread. It returns only keys
     with a reducer: its result, kept under (index, round), and its ledger, each step
     keyed from the start where the section ran (Deps.at), so no two sections share a
     key and its own checkpoints hold them as the run does. Its steps reach the run's
-    log however it ends (I5)."""
+    log however it ends (I5). Then the next section, when they are written one at a
+    time, or the review."""
     deps = runtime.context
     at = position(branch=state["index"])
     taken: list[Step] = []
@@ -206,7 +226,11 @@ def section_team(state: SectionBrief, runtime: Runtime[ReportDeps]) -> dict[str,
             deps.sink.extend(taken)
     result = section_result(state, answered)
     _tell(deps, "section", index=result.index, heading=result.heading, status=result.status)
-    return {"sections": [result], "ledger": list(answered.get("ledger", []))}
+    update = {"sections": [result], "ledger": list(answered.get("ledger", []))}
+    then = state.get("then", [])  # none in a brief a report stopped before there was `then` saved
+    if then:
+        return Command(goto=Send("section_team", {**then[0], "then": then[1:]}), update=update)
+    return Command(goto="review", update=update)
 
 
 def section_deps(deps: ReportDeps, scope: ScopedCorpus, brief: SectionBrief, sink: list[Step], *,
@@ -270,12 +294,12 @@ def review(state: ReportState, runtime: Runtime[ReportDeps]) -> Command:
     """Code's review after each round (the M5 decisions): a section whose first
     round ended incomplete goes back once, as a fresh plain ask, as v1's report
     retries a section that failed, on ask --deep's budget or its share of what the
-    report has left. With --critic, v1's critic reads each complete first round,
-    and one whose passages leave a subject of its heading uncovered goes back too,
-    its Lead told to research it, as v1 retried such a section with another
-    search. While time is left, as many go back, in plan order, as the rounds left
-    allow and the calls left can each write (SECOND_ROUND_MIN); then the report is
-    finished."""
+    report has left. With --critic, v1's critic reads each first round that
+    returned an answer, a decline too, as v1's did, and one whose passages leave a
+    subject of its heading uncovered goes back too, its Lead told to research it,
+    as v1 retried such a section with another search. While time is left, as many
+    go back, in plan order, as the rounds left allow and the calls left can each
+    write (SECOND_ROUND_MIN); then the report is finished."""
     deps = runtime.context
     ledger, sections = state.get("ledger", []), state.get("sections", [])
     if any(section.round for section in sections):  # the sections sent back have been written
@@ -286,7 +310,7 @@ def review(state: ReportState, runtime: Runtime[ReportDeps]) -> Command:
     for latest in (rounds[-1] for _, rounds in sorted(_rounds(sections).items())):
         if latest.status not in (COMPLETE, ABSTAINED):
             back.append((latest, []))
-        elif deps.critic and latest.status == COMPLETE and latest.answer is not None:
+        elif deps.critic and latest.status in (COMPLETE, ABSTAINED) and latest.answer is not None:
             meter = Metered(deps.model, shares(deps.budget, [*ledger, *steps], 1)[0], deps.deadline, "critic",
                             position(branch=latest.index), sink=deps.sink)
             with deps.scope.for_thread() as scope:  # a streamed run runs even one node on a thread of the pool
@@ -312,9 +336,10 @@ def review(state: ReportState, runtime: Runtime[ReportDeps]) -> Command:
         return Command(goto="finalize", update=update)
     _tell(deps, "sent_back", sections=[section.index for section, _ in back])
     allowances = shares(deps.budget, [*ledger, *steps], len(back))
-    return Command(goto=[Send("section_team", SectionBrief(index=section.index, heading=section.heading, round=1,
-                                                           allowance=share, instructions=told))
-                         for (section, told), share in zip(back, allowances, strict=True)], update=update)
+    return Command(goto=_send(deps, [SectionBrief(index=section.index, heading=section.heading, round=1,
+                                                  allowance=share, instructions=told, then=[])
+                                     for (section, told), share in zip(back, allowances, strict=True)]),
+                   update=update)
 
 
 def shown_round(rounds: Sequence[SectionResult]) -> SectionResult:
@@ -366,11 +391,10 @@ def build_report(checkpointer: Any = None) -> Any:
     require_checkpointable(ReportState, SectionBrief)
     graph = StateGraph(ReportState, context_schema=ReportDeps)
     graph.add_node("editor", editor, destinations=("section_team", "finalize"))
-    graph.add_node("section_team", section_team)
+    graph.add_node("section_team", section_team, destinations=("section_team", "review"))
     graph.add_node("review", review, destinations=("section_team", "finalize"))
     graph.add_node("finalize", finish_report)
     graph.add_edge(START, "editor")
-    graph.add_edge("section_team", "review")
     graph.add_edge("finalize", END)
     return graph.compile(checkpointer=checkpointer)
 

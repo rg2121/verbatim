@@ -1950,7 +1950,7 @@ def _go(corpus: CorpusStore, saver: Any, held: Any, thread: str, question: str, 
                         passages=len(matches), papers=len({m.chunk.arxiv_id for m in matches}),
                         citations=len(answer.citations) if answer else 0,
                         rejected=len(answer.rejected) if answer else 0,
-                        declined=answer.declined if answer else outcome.status == ABSTAINED)
+                        declined=outcome.status == ABSTAINED or bool(answer and answer.declined))
         _print_outcome(outcome, evidence, team=team is not None)
         if outcome.error is not None:
             # As v1 failed: recorded as a failure, and the command exits with it.
@@ -2210,7 +2210,8 @@ def _write_report(corpus: CorpusStore, saver: Any, held: Any, thread: str, topic
         recorded.record(status=outcome.status, sections=len(shown),
                         citations=sum(len(section.answer.citations) for section in shown if section.answer),
                         rejected=sum(len(section.answer.rejected) for section in shown if section.answer),
-                        declined=sum(section.answer is None or section.answer.declined for section in shown),
+                        declined=sum(section.answer is None or section.answer.declined or section.status == ABSTAINED
+                                     for section in shown),
                         escalations=sum(bool(section.round) for section in outcome.state.get("sections", [])),
                         calls=outcome.cost.calls)
         mark = marking(outcome.status)

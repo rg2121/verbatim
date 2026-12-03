@@ -95,6 +95,15 @@ def test_a_result_that_is_not_complete_is_marked(corpus: Path, monkeypatch, caps
     assert capsys.readouterr().out.splitlines()[0] == first_line
 
 
+def test_a_returned_answer_that_cites_nothing_is_marked_declined_and_still_shown(corpus: Path, monkeypatch,
+                                                                                  capsys) -> None:
+    ask(monkeypatch, corpus, Model("Machine translation results", DECLINED, "FINAL: 1"), QUESTION)
+    assert capsys.readouterr().out.splitlines()[:2] == [
+        "[declined: the corpus does not answer this] the answer cites no passage", "The passages do not say."]
+    [recorded] = runs(corpus)
+    assert (recorded["outputs"]["status"], recorded["outputs"]["declined"]) == ("abstained", True)
+
+
 def test_a_failed_run_is_marked_fails_the_command_and_can_be_resumed(corpus: Path, monkeypatch, capsys) -> None:
     # Review of M3a: it exited 0 and was recorded as a success; v1's failure was neither.
     first = chunk_of(corpus, FIRST)

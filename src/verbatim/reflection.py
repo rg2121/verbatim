@@ -79,9 +79,16 @@ class Reflection:
     answer: Answer
 
 
+def abstains(answer: Answer) -> bool:
+    """An abstention: an answer that cites nothing, not even a quote its check
+    failed, and marks nothing unverified. Never sent back: pressing it to cite
+    would press it to answer what the passages do not cover."""
+    return not answer.citations and not answer.rejected and UNVERIFIED not in answer.text
+
+
 def problem_count(answer: Answer) -> int:
     """Rejected quotes, markers left unverified and unmarked claims; none in an abstention."""
-    if not answer.citations and not answer.rejected and UNVERIFIED not in answer.text:
+    if abstains(answer):
         return 0
     return (
         len(answer.rejected)
