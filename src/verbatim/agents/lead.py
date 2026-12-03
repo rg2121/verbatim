@@ -97,12 +97,12 @@ def lead_view(question: str, *, subject: str | None, closeness: float | None,
     passage rows (tools.passage_rows), the board's in the order found, each with
     how it was found; the writer's default passages are the first
     `writer_default` of them, and `hidden` more are on the board, not shown
-    (graphs.board_shown). `answers` holds each attempt's text as it would be
+    (ask_graph.board_shown). `answers` holds each attempt's text as it would be
     shown. Passages, answers and notes are each marked as data (I7).
     `instructions` are what the asker asked of the run (ask --plan, --tools),
     and `shape` the question's shape by v1's rule, a hint. `last_call` says this
     decision is the run's last model call. `research` is each research step's
-    brief with how many passages it found (graphs.research_found), and `needs`
+    brief with how many passages it found (ask_graph.research_found), and `needs`
     the passages a part wants (team --needs). `research_first` says a team run
     researches before the Lead may abstain (contract.researches_first)."""
     shown = [f"QUESTION: {question}", *(f"ASKED OF YOU: {line}" for line in instructions),

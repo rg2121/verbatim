@@ -20,7 +20,9 @@ import pytest
 from test_ask_graph import FIRST, GOOD, SECOND, Model, cite
 from test_cli_ask import chunk_of, corpus  # noqa: F401
 from test_report_graph import DROPOUT, PLAN, REGULARISE, TOPIC, TRANSLATE
-from verbatim.agents import graphs
+from verbatim.agents import runner
+from verbatim.contracts import Budget
+from verbatim.retrieval import default_search_options
 from verbatim.cli import run as cli
 from verbatim.corpus import CorpusStore
 
@@ -107,23 +109,23 @@ def test_a_report_that_fails_is_marked_fails_the_command_and_can_be_resumed(corp
 
 
 def asked(monkeypatch, corpus: Path, *flags: str) -> dict:
-    """What `report` hands graphs.run, the run itself left out."""
+    """What `report` hands runner.run, the run itself left out."""
     seen: dict = {}
 
     def capture(topic, deps, **options):
         seen.update(topic=topic, deps=deps, **options)
-        return graphs.Outcome("complete", None, None, "", None, (), {"topic": topic})
+        return runner.Outcome("complete", None, None, "", None, (), {"topic": topic})
 
-    monkeypatch.setattr(graphs, "run", capture)
+    monkeypatch.setattr(runner, "run", capture)
     seen["llm"] = report(monkeypatch, corpus, [Model(), Model()], TOPIC, *flags)
     return seen
 
 
 def test_by_default_a_report_is_v1s_report_agents_written_by_plain_asks(corpus: Path, monkeypatch) -> None:
     deps = asked(monkeypatch, corpus)["deps"]
-    assert deps.search == {"limit": 6, "max_per_paper": 2, **graphs.default_search_options(), "use_compare": False}
+    assert deps.search == {"limit": 6, "max_per_paper": 2, **default_search_options(), "use_compare": False}
     assert (deps.sections, deps.workers, deps.subject_check, deps.deep, deps.critic) == (4, 1, True, False, False)
-    assert deps.budget == graphs.Budget()
+    assert deps.budget == Budget()
 
 
 @pytest.mark.parametrize(("flags", "check"), [

@@ -24,7 +24,8 @@ from verbatim.agents.contract import (
     PROTOCOL_FAILURE,
     marking,
 )
-from verbatim.agents.graphs import Deps, run
+from verbatim.agents.ask_graph import Deps
+from verbatim.agents.runner import run
 from verbatim.agents.runtime import checkpoints
 from verbatim.agents.scoped import ScopedCorpus
 from verbatim.agents.state import Abstain, Inspect, Next
@@ -345,7 +346,7 @@ def test_the_lead_can_give_the_writer_other_passages(store) -> None:
 
 
 def test_the_leads_turns_are_capped(store) -> None:
-    from verbatim.agents.graphs import MAX_LEAD_TURNS
+    from verbatim.agents.ask_graph import MAX_LEAD_TURNS
 
     first = chunk_of(store, FIRST)
     looping = Model("Machine translation results", f"INSPECT: {first}", f"INSPECT: {first}")
@@ -562,7 +563,7 @@ def test_an_incomplete_run_returns_the_first_attempt_by_rank_not_the_latest(stor
 
 
 def test_the_board_is_listed_in_the_order_found() -> None:
-    from verbatim.agents.graphs import board_order, writer_default
+    from verbatim.agents.ask_graph import board_order, writer_default
     from verbatim.agents.state import Evidence, Found
 
     def found(chunk_id: str, round_: int, rank: int) -> Evidence:
@@ -660,7 +661,7 @@ def test_the_lead_reads_the_best_of_a_large_board(tmp_path: Path) -> None:
 
 
 def test_the_board_the_lead_reads_keeps_the_writers_passages_what_is_cited_and_each_searchs_best() -> None:
-    from verbatim.agents.graphs import BOARD_OTHERS, board_shown
+    from verbatim.agents.ask_graph import BOARD_OTHERS, board_shown
     from verbatim.agents.state import Evidence, Found
 
     def found(n: int, round_: int, rank: int) -> Evidence:
@@ -719,7 +720,7 @@ def test_a_skeptic_with_no_claim_works_from_the_brief(store) -> None:
 
 
 def test_a_researcher_is_told_of_at_most_ten_papers_by_name() -> None:
-    from verbatim.agents.graphs import _known
+    from verbatim.agents.ask_graph import _known
     from verbatim.agents.state import Evidence, Found
 
     board = [Evidence(f"{n:020x}", f"2609.{n:05d}v1", (Found(0, "t", "q", n, "opening"),))
@@ -810,7 +811,7 @@ def test_a_recency_question_goes_to_the_catalogue(store) -> None:
 
 def test_the_writer_reads_nothing_but_its_brief(store) -> None:
     # I3: no Lead notes, no INSPECT output and no research note reach the Writer.
-    from verbatim.agents.graphs import passages_for
+    from verbatim.agents.ask_graph import passages_for
     from verbatim.answers import SYSTEM_PROMPT, build_prompt
 
     first = chunk_of(store, FIRST)
@@ -852,7 +853,7 @@ def stopped_run(store, saver, thread_id: str = "t1") -> Deps:
 
 
 def test_a_stopped_run_resumes_where_it_stopped(store, tmp_path: Path) -> None:
-    from verbatim.agents.graphs import saved_settings
+    from verbatim.agents.runner import saved_settings
 
     first = chunk_of(store, FIRST)
     with checkpoints(tmp_path / "checkpoints.db") as saver:
@@ -867,11 +868,11 @@ def test_a_stopped_run_resumes_where_it_stopped(store, tmp_path: Path) -> None:
 
 
 def test_a_resumed_run_has_the_time_its_budget_has_left(store, tmp_path: Path, monkeypatch) -> None:
-    from verbatim.agents import graphs
+    from verbatim.agents import runner
 
     with checkpoints(tmp_path / "checkpoints.db") as saver:
         deps = stopped_run(store, saver)
-        monkeypatch.setattr(graphs, "time_used", lambda saver, thread_id: 30.0)
+        monkeypatch.setattr(runner, "time_used", lambda saver, thread_id: 30.0)
         late = replace(deps, model=Model(), budget=Budget(max_seconds=30))
         outcome = run(None, late, saver=saver, thread_id="t1", resume=True)
     assert outcome.status == BUDGET_EXHAUSTED and "deadline" in outcome.reason
@@ -887,7 +888,7 @@ def test_only_an_unfinished_run_can_be_resumed(store, tmp_path: Path) -> None:
 
 
 def test_a_failed_run_keeps_its_checkpoint_to_be_resumed(store, tmp_path: Path) -> None:
-    from verbatim.agents.graphs import latest_thread
+    from verbatim.agents.runner import latest_thread
 
     failing = Model("Machine translation results", "NEXT: writer", RuntimeError("the server went away"))
     with checkpoints(tmp_path / "checkpoints.db") as saver:
@@ -1097,7 +1098,7 @@ def test_a_passage_an_attempt_cites_stays_on_a_large_board(tmp_path: Path) -> No
 
 
 def test_a_passage_two_searches_found_takes_its_better_rank() -> None:
-    from verbatim.agents.graphs import BOARD_OTHERS, board_shown
+    from verbatim.agents.ask_graph import BOARD_OTHERS, board_shown
     from verbatim.agents.state import Evidence, Found
 
     def found(n: int, *ranks: int) -> Evidence:
@@ -1131,7 +1132,7 @@ def sessions(saver, thread_id: str = "t1") -> list:
 
 
 def test_every_checkpoint_says_which_session_wrote_it_nested_ones_too(store, tmp_path: Path) -> None:
-    from verbatim.agents.graphs import stopped
+    from verbatim.agents.runner import stopped
 
     stopping = Model("Machine translation results", "NEXT: researcher, writer\nBRIEF: how dropout was applied",
                      "CALL: search_chunks\nquery: dropout sub-layer", KeyboardInterrupt())
@@ -1171,7 +1172,7 @@ def test_a_run_resumed_twice_counts_none_of_the_time_it_sat_stopped(store, tmp_p
 
 def test_a_run_going_on_in_another_process_is_neither_run_again_nor_picked_as_the_latest(store, tmp_path: Path) -> None:
     from helpers import held_elsewhere
-    from verbatim.agents.graphs import latest_thread
+    from verbatim.agents.runner import latest_thread
     from verbatim.agents.runtime import RunInProgress
 
     with checkpoints(tmp_path / "checkpoints.db") as saver:
@@ -1191,7 +1192,7 @@ def test_a_run_going_on_in_another_process_is_neither_run_again_nor_picked_as_th
 
 def test_stopped_runs_are_listed_newest_first_and_can_be_discarded(store, tmp_path: Path) -> None:
     from helpers import held_elsewhere
-    from verbatim.agents.graphs import discard, stopped
+    from verbatim.agents.runner import discard, stopped
     from verbatim.agents.runtime import RunInProgress
 
     with checkpoints(tmp_path / "checkpoints.db") as saver:
@@ -1214,7 +1215,7 @@ def test_stopped_runs_are_listed_newest_first_and_can_be_discarded(store, tmp_pa
 
 
 def test_what_a_result_rests_on_is_its_returned_attempts_passages_or_else_the_opening_search(store) -> None:
-    from verbatim.agents.graphs import shown_passages
+    from verbatim.agents.ask_graph import shown_passages
 
     first, second = chunk_of(store, FIRST), chunk_of(store, SECOND)
     scope = ScopedCorpus(store)
@@ -1512,7 +1513,7 @@ def test_each_research_step_queued_works_on_its_own_brief_or_claim(store) -> Non
 
 
 def test_what_each_research_step_found_is_counted_from_the_board() -> None:
-    from verbatim.agents.graphs import research_found
+    from verbatim.agents.ask_graph import research_found
     from verbatim.agents.state import Evidence, Found, Note
 
     def way(agent: str, task: str) -> Found:
@@ -1530,10 +1531,10 @@ def test_what_each_research_step_found_is_counted_from_the_board() -> None:
 
 def test_langgraphs_recursion_limit_grows_with_the_leads_turns(store, monkeypatch) -> None:
     # team --max-steps can give the Lead more turns than RECURSION_LIMIT was set for.
-    from verbatim.agents import graphs
+    from verbatim.agents import ask_graph
 
     first = chunk_of(store, FIRST)
-    monkeypatch.setattr(graphs, "RECURSION_LIMIT", 3)
+    monkeypatch.setattr(ask_graph, "RECURSION_LIMIT", 3)
     replies = ("Machine translation results", *[f"INSPECT: {first}"] * 3, "ABSTAIN: enough")
     outcome = ask(store, Model(*replies), max_turns=4)
     assert outcome.status == ABSTAINED

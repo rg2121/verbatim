@@ -1,7 +1,7 @@
 """I5 across sessions: a call made in a node that never finished is counted once.
 
 A failed or interrupted node writes nothing to the run's state, so its calls
-reach no checkpoint. graphs.run keeps them in the checkpoint file when the run
+reach no checkpoint. runner.run keeps them in the checkpoint file when the run
 stops (on a failure or Ctrl-C, not a kill), and a resumed run counts them: in
 what it shows it spent, against its budget, and in a stopped run's listing. A
 run that finishes, or is discarded, leaves none behind.
@@ -14,9 +14,10 @@ from pathlib import Path
 import pytest
 
 from test_ask_graph import FIRST, GOOD, QUESTION, SEARCH, Embedder, Model, chunk_of, cite, store  # noqa: F401
-from verbatim.agents import graphs
+from verbatim.agents import runner
 from verbatim.agents.contract import BUDGET_EXHAUSTED, COMPLETE, ERROR
-from verbatim.agents.graphs import Deps, run
+from verbatim.agents.ask_graph import Deps
+from verbatim.agents.runner import run
 from verbatim.agents.runtime import checkpoints, forget_lost, keep_lost, lost_steps
 from verbatim.agents.scoped import ScopedCorpus
 from verbatim.agents.state import Step, spent
@@ -38,7 +39,7 @@ def test_a_call_lost_to_a_failure_is_counted_once_when_the_run_goes_on(store, tm
         failed = run(QUESTION, plain(store, Model("Machine translation", RuntimeError("down"))), saver=saver,
                      thread_id="t")
         assert failed.status == ERROR and [step.name for step in failed.ledger] == ["describer", "writer"]
-        [stopped] = graphs.stopped(saver)
+        [stopped] = runner.stopped(saver)
         assert stopped.calls == 2  # the writer's failed call is counted with the rest
         again = run(None, plain(store, Model(written(store))), saver=saver, thread_id="t", resume=True)
         assert lost_steps(saver, "t") == []  # a finished run leaves none behind
@@ -80,7 +81,7 @@ def test_a_run_that_stops_twice_keeps_both_sessions_lost_calls(store, tmp_path: 
 def test_a_discarded_run_leaves_no_lost_calls_behind(store, tmp_path: Path) -> None:
     with checkpoints(tmp_path / "checkpoints.db") as saver:
         run(QUESTION, plain(store, Model("Machine translation", RuntimeError("down"))), saver=saver, thread_id="t")
-        graphs.discard(saver, "t")
+        runner.discard(saver, "t")
         assert lost_steps(saver, "t") == []
 
 

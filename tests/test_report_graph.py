@@ -20,20 +20,19 @@ from helpers import chunked_corpus
 from test_ask_graph import Embedder, Model, chunk_of, cite
 from test_cli_ask import DECLINED
 from verbatim.agents.contract import ABSTAINED, BUDGET_EXHAUSTED, COMPLETE, ERROR, PROTOCOL_FAILURE
-from verbatim.agents import graphs
-from verbatim.agents.graphs import (
-    ASK_BUDGET,
-    DEEP_BUDGET,
+from verbatim.agents import runner
+from verbatim.agents.ask_graph import ASK_BUDGET, DEEP_BUDGET
+from verbatim.agents.report_graph import (
     ReportDeps,
     ReportTrace,
     SectionBrief,
     as_report,
     recheck,
     report_deps,
-    run,
     section_deps,
     shown_round,
 )
+from verbatim.agents.runner import run
 from verbatim.agents.runtime import Deadline, checkpoints
 from verbatim.agents.scoped import ScopedCorpus
 from verbatim.agents.state import Allowance, SectionResult, Tally, spent
@@ -477,13 +476,13 @@ def test_a_stopped_report_is_found_and_resumed_as_a_report_not_an_ask(store, tmp
     with checkpoints(tmp_path / "checkpoints.db") as saver:
         with pytest.raises(KeyboardInterrupt):
             report(store, Model(TRANSLATE), [Model(subject, KeyboardInterrupt())], saver=saver, thread_id="r")
-        [stopped] = graphs.stopped(saver, "report")
+        [stopped] = runner.stopped(saver, "report")
         # The plan, the subject check, and the writer's call Ctrl-C stopped (I5).
         assert (stopped.thread, stopped.question, stopped.calls) == ("r", TOPIC, 3)
-        assert graphs.stopped(saver) == [] and graphs.latest_thread(saver) is None
-        assert graphs.latest_thread(saver, "report") == "r"
-        assert graphs.saved_settings(saver, "r", "report") == (TOPIC, {})
-        assert graphs.saved_settings(saver, "r") is None
+        assert runner.stopped(saver) == [] and runner.latest_thread(saver) is None
+        assert runner.latest_thread(saver, "report") == "r"
+        assert runner.saved_settings(saver, "r", "report") == (TOPIC, {})
+        assert runner.saved_settings(saver, "r") is None
         outcome = report(store, Model(), [Model(written)], saver=saver, thread_id="r", resume=True)
     assert outcome.status == COMPLETE and outcome.sections[0].answer.text == f"{GOOD} [1]."
 

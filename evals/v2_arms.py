@@ -160,7 +160,7 @@ except ImportError:  # Windows has no flock; there a records folder is not held
 from dotenv import dotenv_values
 
 from verbatim import config
-from verbatim.agents import graphs
+from verbatim.agents import ask_graph, gaps_graph, report_graph, runner
 from verbatim.agents.contract import FAILED, TERMINAL_STATES
 from verbatim.agents.protocol import ProtocolError, parse_lead
 from verbatim.agents.runtime import checkpoints
@@ -397,25 +397,25 @@ class Worker:
         return self._sets[set_name]
 
     def ask(self, case: dict[str, Any], thread: str, decisions: list[Decided],
-            arm: str = "ask") -> tuple[graphs.Outcome, ScopedCorpus]:
+            arm: str = "ask") -> tuple[runner.Outcome, ScopedCorpus]:
         """`verbatim ask QUESTION`, or for the team arm `verbatim team QUESTION`,
         on one case, the papers it names hidden from the run."""
         settings = self.team_settings if arm == "team" else self.settings
         scope = ScopedCorpus(self.corpus, case.get("hide", ()))
-        deps = graphs.ask_deps(settings, scope, self.embedder, self.completion)
+        deps = ask_graph.ask_deps(settings, scope, self.embedder, self.completion)
         deps = replace(deps, policy=Recorded(deps.policy, decisions))
-        return graphs.run(case["question"], deps, saver=self.saver, thread_id=thread,
+        return runner.run(case["question"], deps, saver=self.saver, thread_id=thread,
                           settings=settings), scope
 
-    def report(self, case: dict[str, Any], thread: str) -> graphs.Outcome:
+    def report(self, case: dict[str, Any], thread: str) -> runner.Outcome:
         """`verbatim report TOPIC` on one case: the Editor on the client the CLI
         builds, and each section on a client of its own, as the CLI gives it."""
         settings = self.report_settings
-        deps = graphs.report_deps(settings, ScopedCorpus(self.corpus), self.embedder, self.completion,
-                                  lambda index: RoleCompletion(settings["llm"]))
-        return graphs.run(case["topic"], deps, saver=self.saver, thread_id=thread, settings=settings)
+        deps = report_graph.report_deps(settings, ScopedCorpus(self.corpus), self.embedder, self.completion,
+                                        lambda index: RoleCompletion(settings["llm"]))
+        return runner.run(case["topic"], deps, saver=self.saver, thread_id=thread, settings=settings)
 
-    def report_fields(self, outcome: graphs.Outcome, thread: str) -> dict[str, Any]:
+    def report_fields(self, outcome: runner.Outcome, thread: str) -> dict[str, Any]:
         """What the scorer reads of a report, section by section, as v1's worker
         records one, and what v2 reports of how it wrote it: each section's state,
         why, and the round shown; the sections sent back; the facts across them."""
@@ -423,7 +423,7 @@ class Worker:
         return {
             "sections": [{"heading": section.heading, "answer": answer_fields(section.answer),
                           "subject": section.subject, "closeness": section.closeness,
-                          "evidence": graphs.section_evidence(self.corpus, section), "status": section.status,
+                          "evidence": report_graph.section_evidence(self.corpus, section), "status": section.status,
                           "reason": section.reason, "round": section.round} for section in outcome.sections],
             "escalations": sum(bool(section.round) for section in outcome.state.get("sections", [])),
             "thread": thread,
@@ -435,7 +435,7 @@ class Worker:
                 "incomplete": list(facts.incomplete)},
         }
 
-    def gaps(self, case: dict[str, Any], outcomes: list[graphs.Outcome]) -> dict[str, Any]:
+    def gaps(self, case: dict[str, Any], outcomes: list[runner.Outcome]) -> dict[str, Any]:
         """`verbatim gaps`'s Falsifier on one frozen claim, with its paper visible and
         then hidden, as v1's worker runs v1's: the claim falsified as it is, with no
         gap proposed, each condition a run of its own, appended to `outcomes`. Each
@@ -443,9 +443,9 @@ class Worker:
         that failed ends the case."""
         payload: dict[str, Any] = {"planted": case["arxiv_id"]}
         for condition, hidden in (("visible", ()), ("hidden", (case["arxiv_id"],))):
-            deps = graphs.gaps_deps(self.gaps_settings, ScopedCorpus(self.corpus, hidden), self.embedder,
-                                    self.completion)
-            outcome = graphs.run(case["topic"], replace(deps, claims=(case["claim"],)))
+            deps = gaps_graph.gaps_deps(self.gaps_settings, ScopedCorpus(self.corpus, hidden), self.embedder,
+                                        self.completion)
+            outcome = runner.run(case["topic"], replace(deps, claims=(case["claim"],)))
             outcomes.append(outcome)
             if outcome.error is not None:
                 break
@@ -460,12 +460,12 @@ class Worker:
         payload["team"] = [step.name for outcome in outcomes for step in outcome.ledger if step.kind == "model"]
         return payload
 
-    def fields(self, case: dict[str, Any], outcome: graphs.Outcome, scope: ScopedCorpus,
+    def fields(self, case: dict[str, Any], outcome: runner.Outcome, scope: ScopedCorpus,
                decisions: Sequence[Decided], thread: str) -> dict[str, Any]:
         """What the scorer reads, as v1's worker records it, and what v2 reports of its own choices."""
         state, answer = outcome.state, outcome.answer
         evidence = [] if outcome.status == ERROR else describe_evidence(
-            self.corpus, case["question"], graphs.shown_passages(scope, outcome), subject=state.get("subject"),
+            self.corpus, case["question"], ask_graph.shown_passages(scope, outcome), subject=state.get("subject"),
             closeness=state.get("closeness")).lines(answered=answer is not None)
         shown = outcome.tally
         return {
@@ -486,7 +486,7 @@ class Worker:
             "attempts": attempts(state.get("drafts", [])),
             "inspect": inspect_use(decisions),
             "verifier_decisions": verifier_decisions(state.get("citations", [])),
-            "research": [list(step) for step in graphs.research_found(state.get("notes", []),
+            "research": [list(step) for step in ask_graph.research_found(state.get("notes", []),
                                                                          state.get("board", []))],
             "from_skeptic": None if answer is None else list(from_skeptic(state.get("board", []), answer)),
         }
@@ -500,7 +500,7 @@ class Worker:
         row = self.rows(set_name)[case]
         thread = f"{set_name}-{case}-{uuid4().hex[:8]}"
         started = time.monotonic()
-        outcomes: list[graphs.Outcome] = []
+        outcomes: list[runner.Outcome] = []
         payload: dict[str, Any] = {}
         decisions: list[Decided] = []
         try:

@@ -18,9 +18,10 @@ import pytest
 from helpers import chunked_corpus
 from test_ask_graph import Embedder, Model, cite
 from test_cli_ask import DECLINED
-from verbatim.agents import graphs
+from verbatim.agents import gaps_graph, runner
 from verbatim.agents.contract import BUDGET_EXHAUSTED, COMPLETE, legal_verdicts
-from verbatim.agents.graphs import GapsDeps, run
+from verbatim.agents.gaps_graph import GapsDeps
+from verbatim.agents.runner import run
 from verbatim.agents.scoped import ScopedCorpus
 from verbatim.agents.state import spent
 from verbatim.answers import FormatError
@@ -106,7 +107,8 @@ def test_a_verdict_the_evidence_does_not_make_legal_is_never_shown(store, monkey
     # I6, enforced by code whatever decides the verdict: "refuted" with no verified citation.
     from verbatim.gaps import Finding
 
-    monkeypatch.setattr(graphs, "judged", lambda gap, effort, answer: Finding(gap=gap, verdict=REFUTED, effort=effort))
+    monkeypatch.setattr(gaps_graph, "judged",
+                        lambda gap, effort, answer: Finding(gap=gap, verdict=REFUTED, effort=effort))
     outcome = gaps(store, Model(QUERIES, DECLINED), claims=(CLAIM,))
     assert outcome.status == "error" and "not legal on its evidence (I6)" in outcome.reason
 
@@ -179,11 +181,11 @@ def test_a_gaps_run_kept_in_checkpoints_is_told_apart_from_a_report(store, tmp_p
         with pytest.raises(KeyboardInterrupt):
             run(TOPIC, GapsDeps(scope=ScopedCorpus(store), embedder=Embedder(), model=Model(KeyboardInterrupt())),
                 saver=saver, thread_id="g")
-        assert graphs.kind_of(saver, "g") == "gaps" and graphs.stopped(saver, "report") == []
+        assert runner.kind_of(saver, "g") == "gaps" and runner.stopped(saver, "report") == []
 
 
 def options_reach(store, **given: Any) -> GapsDeps:
-    return graphs.gaps_deps({"limit": 4, "queries": 4, **given}, ScopedCorpus(store), Embedder(), Model())
+    return gaps_graph.gaps_deps({"limit": 4, "queries": 4, **given}, ScopedCorpus(store), Embedder(), Model())
 
 
 def test_the_limit_and_queries_flags_reach_the_run(store) -> None:

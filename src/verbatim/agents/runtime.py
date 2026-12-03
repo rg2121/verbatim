@@ -39,12 +39,13 @@ except ImportError:  # Windows has no flock; there a run is not held
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.config import get_config
+from langgraph.types import Command
 
 from verbatim.agents.state import RECORDS, Allowance, Step, spent
 from verbatim.contracts import Budget, Cost
 
 BUSY_TIMEOUT = 30  # seconds a writer waits for another process instead of failing
-# Checkpoint metadata: when the session that wrote the checkpoint began. graphs.run
+# Checkpoint metadata: when the session that wrote the checkpoint began. runner.run
 # stamps it on every checkpoint of a run, nested graphs' too.
 SESSION = "session_started"
 
@@ -142,6 +143,38 @@ class Serialized:
 
 class OutOfBudget(Exception):
     """A model call the run's limits do not allow."""
+
+
+def calls_left(budget: Budget, steps: Sequence[Step]) -> int | None:
+    """The model calls `budget` has left after `steps`; None: no limit."""
+    return None if budget.max_calls is None else max(budget.max_calls - spent(steps).calls, 0)
+
+
+def out_of(budget: Budget, steps: Sequence[Step], stop: OutOfBudget) -> str:
+    """Why the budget ended a run, in the run's terms; a step's own share
+    would read "0 of 0 calls spent". The deadline says so in its own words."""
+    used = spent(steps)
+    if budget.max_calls is not None and used.calls >= budget.max_calls:
+        return f"the run's {budget.max_calls} model calls are spent"
+    if budget.max_tokens is not None and used.tokens >= budget.max_tokens:
+        return f"the run's {budget.max_tokens:,} tokens are spent"
+    return str(stop)
+
+
+def least(*limits: int | None) -> int | None:
+    """The tightest of these limits; None, no limit, if none is set."""
+    given = [limit for limit in limits if limit is not None]
+    return min(given) if given else None
+
+
+def less(limit: int | None, used: int) -> int | None:
+    """A limit less what was used already, never below zero; None stays no limit."""
+    return None if limit is None else max(limit - used, 0)
+
+
+def finish(status: str, update: dict[str, Any], reason: str = "") -> Command:
+    """End a run in a terminal state (I2): to its finalize node, saying why."""
+    return Command(goto="finalize", update={**update, "status": status, "reason": reason})
 
 
 class Metered:
@@ -266,6 +299,11 @@ def lost_steps(saver: Any, thread_id: str) -> list[Step]:
     steps = [json.loads(row[0]) for row in rows]
     return [Step(key=tuple(step["key"]), kind=step["kind"], name=step["name"], cost=Cost(**step["cost"]))
             for step in steps]
+
+
+def lost_at(lost: Sequence[Step], at: Sequence[int | str]) -> list[Step]:
+    """The lost calls made where `at` names, by the start of their keys; none for no place."""
+    return [step for step in lost if at and step.key[:len(at)] == tuple(at)]
 
 
 def forget_lost(saver: Any, thread_id: str) -> None:

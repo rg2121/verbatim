@@ -17,7 +17,7 @@ from helpers import chunked_corpus
 from test_ask_graph import Embedder, Model, cite
 from test_gaps_graph import CLAIM, FIRST, PAPERS, QUERIES, QUOTE, TOPIC, VAGUE
 from verbatim import config
-from verbatim.agents import graphs
+from verbatim.agents import runner
 from verbatim.cli import run as cli
 from verbatim.corpus import CorpusStore
 
@@ -92,9 +92,9 @@ def test_the_limit_and_queries_flags_reach_the_run(corpus: Path, monkeypatch) ->
 
     def capture(topic, deps, **options):
         seen.update(topic=topic, deps=deps)
-        return graphs.Outcome("complete", None, None, "", None, (), {"findings": [], "rejected": []})
+        return runner.Outcome("complete", None, None, "", None, (), {"findings": [], "rejected": []})
 
-    monkeypatch.setattr(graphs, "run", capture)
+    monkeypatch.setattr(runner, "run", capture)
     gaps(monkeypatch, corpus, Model(), TOPIC, "--limit", "2", "--queries", "3")
     assert (seen["topic"], seen["deps"].limit, seen["deps"].queries, seen["deps"].claims) == (TOPIC, 2, 3, ())
 

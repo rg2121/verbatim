@@ -88,7 +88,7 @@ class Evidence(Record):
 @dataclass(frozen=True)
 class SectionResult(Record):
     """What one round of a section returns: its terminal state and why, the
-    attempt it returned as shown, with its counts (graphs.finalize), what its
+    attempt it returned as shown, with its counts (ask_graph.finalize), what its
     passages are about, and the passages that attempt was written from; with
     report --critic, what v1's critic found in it. Kept under (plan index,
     round), so a section sent back keeps every attempt, and which one a report
@@ -187,7 +187,7 @@ class Next(Record):
     """Take these steps in order. `briefs` say what each researcher must find,
     and `claims` what each skeptic must test, in the order they are queued
     (contract.skeptic_claims); `passages` are a writer step's passages, the
-    board's first when empty (graphs.writer_default)."""
+    board's first when empty (ask_graph.writer_default)."""
 
     steps: tuple[str, ...]
     briefs: tuple[str, ...] = ()

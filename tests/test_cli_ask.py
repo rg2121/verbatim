@@ -17,7 +17,7 @@ import pytest
 from helpers import chunked_corpus
 from test_ask_graph import FIRST, GOOD, OTHER, PASSAGE, QUESTION, SECOND, Embedder, Model, cite
 from verbatim import config
-from verbatim.agents import graphs
+from verbatim.agents import ask_graph, runner
 from verbatim.agents.contract import LEAD_STEPS
 from verbatim.agents.runtime import checkpoints
 from verbatim.cli import run as cli
@@ -74,7 +74,7 @@ def test_ask_answers_through_the_team(corpus: Path, monkeypatch, capsys) -> None
     assert "  the team: describer, writer\n" in printed
     assert "  2 model calls, 20 tokens in, 10 out" in printed
     with checkpoints(config.CHECKPOINTS_PATH) as saver:
-        assert graphs.latest_thread(saver) is None  # a finished run keeps no checkpoint
+        assert runner.latest_thread(saver) is None  # a finished run keeps no checkpoint
     [recorded] = runs(corpus)
     assert recorded["ok"] == 1
     assert recorded["outputs"] == {"status": "complete", "attempts": 1, "calls": 2, "passages": 2,
@@ -121,16 +121,16 @@ def test_a_stopped_run_is_resumed_with_the_settings_it_was_asked_with(corpus: Pa
     assert stopped.value.code == 130
     thread = capsys.readouterr().err.split("--resume ")[1].split("`")[0]
     seen: dict = {}
-    real = graphs.ask_deps
+    real = ask_graph.ask_deps
 
     def recording(settings, *args, **options):
         seen["deps"] = real(settings, *args, **options)
         return seen["deps"]
 
-    monkeypatch.setattr(graphs, "ask_deps", recording)
+    monkeypatch.setattr(ask_graph, "ask_deps", recording)
     given = ask(monkeypatch, corpus, Model(cite(f"{GOOD} [1].", (1, first, GOOD)), "FINAL: 1"),
                 "--resume", thread)
-    assert given["llm"] == "a-model" and seen["deps"].budget == graphs.DEEP_BUDGET
+    assert given["llm"] == "a-model" and seen["deps"].budget == ask_graph.DEEP_BUDGET
     assert capsys.readouterr().out.startswith(f"{GOOD} [1].\n")
     assert [r["inputs"]["resumed"] for r in runs(corpus)] == [False, True]
 
@@ -139,14 +139,14 @@ def test_a_stopped_run_is_resumed_with_the_settings_it_was_asked_with(corpus: Pa
 
 
 def asked(monkeypatch, corpus: Path, *flags: str) -> dict:
-    """What `ask` hands graphs.run, the run itself left out."""
+    """What `ask` hands runner.run, the run itself left out."""
     seen: dict = {}
 
     def capture(question, deps, **options):
         seen.update(question=question, deps=deps, **options)
-        return graphs.Outcome("abstained", None, None, "stopped here", None, (), {})
+        return runner.Outcome("abstained", None, None, "stopped here", None, (), {})
 
-    monkeypatch.setattr(graphs, "run", capture)
+    monkeypatch.setattr(runner, "run", capture)
     seen["llm"] = ask(monkeypatch, corpus, Model(), QUESTION, *flags)["llm"]
     return seen
 
@@ -155,7 +155,7 @@ def test_by_default_the_team_answers_on_a_small_budget_searching_as_v1(corpus: P
     seen = asked(monkeypatch, corpus)
     deps = seen["deps"]
     ranking = {**default_search_options(), "use_compare": False}
-    assert deps.budget == graphs.ASK_BUDGET and deps.steps == LEAD_STEPS and deps.instructions == ()
+    assert deps.budget == ask_graph.ASK_BUDGET and deps.steps == LEAD_STEPS and deps.instructions == ()
     assert deps.search == {"limit": config.ASK_PASSAGES, "arxiv_id": None,
                            "max_per_paper": config.ASK_MAX_PER_PAPER, "include_references": False, **ranking}
     assert deps.retrieval == {**ranking, "include_references": False}
@@ -166,9 +166,10 @@ def test_by_default_the_team_answers_on_a_small_budget_searching_as_v1(corpus: P
 
 
 @pytest.mark.parametrize(("flags", "check"), [
-    (["--deep"], lambda deps: deps.budget == graphs.DEEP_BUDGET and not (deps.plain or deps.v1_moves)),
-    (["--plan"], lambda deps: deps.instructions == (graphs.PLAN_INSTRUCTION,) and not (deps.plain or deps.v1_moves)),
-    (["--tools"], lambda deps: deps.instructions == (graphs.TOOLS_INSTRUCTION,) and not (deps.plain or deps.v1_moves)),
+    (["--deep"], lambda deps: deps.budget == ask_graph.DEEP_BUDGET and not (deps.plain or deps.v1_moves)),
+    (["--plan"], lambda deps: deps.instructions == (ask_graph.PLAN_INSTRUCTION,) and not (deps.plain or deps.v1_moves)),
+    (["--tools"],
+     lambda deps: deps.instructions == (ask_graph.TOOLS_INSTRUCTION,) and not (deps.plain or deps.v1_moves)),
     (["--no-rerank"], lambda deps: deps.search["reranker"] is None and deps.retrieval["reranker"] is None),
     (["--no-graph"], lambda deps: not deps.search["use_graph"] and not deps.retrieval["use_graph"]),
     (["--use-compare"], lambda deps: deps.search["use_compare"] and deps.retrieval["use_compare"]),
@@ -179,7 +180,7 @@ def test_by_default_the_team_answers_on_a_small_budget_searching_as_v1(corpus: P
     (["--no-subject-check"], lambda deps: not deps.subject_check),
     (["--arxiv-id", "2608.11111v1"],
      lambda deps: deps.search["arxiv_id"] == "2608.11111v1" and deps.steps == ("writer", "verifier")
-     and deps.instructions == (graphs.ONE_PAPER_INSTRUCTION.format(arxiv_id="2608.11111v1"),)),
+     and deps.instructions == (ask_graph.ONE_PAPER_INSTRUCTION.format(arxiv_id="2608.11111v1"),)),
 ])
 def test_each_flag_reaches_the_run(corpus: Path, monkeypatch, flags: list[str], check) -> None:
     monkeypatch.setattr(config, "RERANKER", "colbert")  # the shipped default; the suite turns it off
@@ -237,7 +238,7 @@ def test_quoted_phrases_the_check_changed_are_shown(corpus: Path, monkeypatch, c
             QuotationProblem(quote="decohere quickly at higher temperatures", marker=1, found_in=2),
         ],
     )
-    monkeypatch.setattr(graphs, "run", lambda question, deps, **options: graphs.Outcome(
+    monkeypatch.setattr(runner, "run", lambda question, deps, **options: runner.Outcome(
         "complete", answer, None, "", None, (), {}))
     ask(monkeypatch, corpus, Model(), QUESTION)
     printed = capsys.readouterr().out
@@ -313,8 +314,8 @@ def test_the_budgets_are_the_ones_the_pilot_checks() -> None:
     # The pilot measures them against the cost and budget gates; a change is a decision.
     from verbatim.contracts import Budget
 
-    assert graphs.ASK_BUDGET == Budget(max_calls=12, max_attempts=3)
-    assert graphs.DEEP_BUDGET == Budget(max_calls=30, max_attempts=6)
+    assert ask_graph.ASK_BUDGET == Budget(max_calls=12, max_attempts=3)
+    assert ask_graph.DEEP_BUDGET == Budget(max_calls=30, max_attempts=6)
 
 
 def test_the_image_keeps_every_data_path_on_its_volume() -> None:
@@ -430,10 +431,11 @@ def test_a_run_saved_before_runs_kept_their_corpus_says_so(corpus: Path, monkeyp
     from verbatim.agents.scoped import ScopedCorpus
 
     with CorpusStore(corpus) as store, checkpoints(config.CHECKPOINTS_PATH) as saver:
-        deps = graphs.Deps(scope=ScopedCorpus(store), embedder=Stub(), search={"limit": 8, **default_search_options()},
-                           model=Model("Machine translation results", "NEXT: writer", KeyboardInterrupt()))
+        deps = ask_graph.Deps(scope=ScopedCorpus(store), embedder=Stub(),
+                              search={"limit": 8, **default_search_options()},
+                              model=Model("Machine translation results", "NEXT: writer", KeyboardInterrupt()))
         with pytest.raises(KeyboardInterrupt):
-            graphs.run(QUESTION, deps, saver=saver, thread_id="old123", settings={"passages": 8})
+            runner.run(QUESTION, deps, saver=saver, thread_id="old123", settings={"passages": 8})
     with pytest.raises(SystemExit, match="run old123 was saved before runs kept the corpus they read"):
         ask(monkeypatch, corpus, Model(), "--resume", "old123")
     ask(monkeypatch, corpus, Model(), "--stopped")
@@ -462,7 +464,7 @@ def test_one_stopped_run_is_listed_in_the_singular_and_in_local_time(corpus: Pat
     ask(monkeypatch, corpus, Model(), "--stopped")
     lines = capsys.readouterr().out.splitlines()
     with checkpoints(config.CHECKPOINTS_PATH) as saver:
-        [listed] = graphs.stopped(saver)
+        [listed] = runner.stopped(saver)
     assert lines[0] == "1 stopped run, the latest first; go on with one with `verbatim ask --resume RUN`"
     saved = listed.saved.astimezone(ZoneInfo("Asia/Kathmandu"))
     assert lines[1] == f"{thread}  {saved:%Y-%m-%d %H:%M}  1 model call  {QUESTION}"

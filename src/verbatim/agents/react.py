@@ -76,7 +76,7 @@ class AgentState(TypedDict, total=False):
 
 
 def build_agent(spec: AgentSpec) -> Any:
-    """The agent's subgraph; its context is the run's (graphs.Deps)."""
+    """The agent's subgraph; its context is the run's (ask_graph.Deps)."""
     schemas = {schema["name"]: schema for schema in TOOL_SCHEMAS if schema["name"] in spec.tools}
 
     def think(state: AgentState, runtime: Runtime[Any]) -> Command:

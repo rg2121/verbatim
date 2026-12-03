@@ -20,7 +20,7 @@ import pytest
 from test_ask_graph import FIRST, GOOD, QUESTION, Model, cite
 from test_cli_ask import ask, chunk_of, corpus  # noqa: F401 - corpus is a fixture
 from verbatim import config
-from verbatim.agents import graphs
+from verbatim.agents import ask_graph, runner
 from verbatim.agents.runtime import checkpoints
 from verbatim.agents.state import Evidence, Found
 from verbatim.cli import from_skeptic, run as cli
@@ -85,7 +85,7 @@ def test_a_question_that_starts_with_a_dash_is_a_question(corpus: Path, monkeypa
 def test_the_team_brief_names_the_queues_limit() -> None:
     from verbatim.agents.contract import MAX_QUEUE
 
-    assert f"(a NEXT line holds at most {MAX_QUEUE} steps)" in graphs.TEAM_INSTRUCTION.format(tasks=3, needs=2)
+    assert f"(a NEXT line holds at most {MAX_QUEUE} steps)" in ask_graph.TEAM_INSTRUCTION.format(tasks=3, needs=2)
 
 
 @pytest.mark.parametrize("flag", ["--tasks", "--needs", "--max-steps"])
@@ -111,7 +111,7 @@ def test_a_stopped_team_run_is_listed_as_such_and_resumed_as_a_team(corpus: Path
     assert printed.startswith(f"{GOOD} [1].\n") and "rest on a passage only the skeptic found" in printed
     assert [command for command, _, _ in recorded(corpus)] == ["team", "team"]
     with checkpoints(config.CHECKPOINTS_PATH) as saver:
-        assert graphs.latest_thread(saver) is None
+        assert runner.latest_thread(saver) is None
 
 
 def test_the_skeptics_share_counts_citations_on_passages_only_it_found() -> None:
@@ -136,10 +136,10 @@ def test_team_settings_are_asks_with_the_teams_flags(corpus: Path) -> None:
     from verbatim.cli import ask_settings
 
     assert settings == ask_settings(asked) | {"team": {"tasks": 4, "needs": 1, "max_steps": 20}}
-    deps = graphs.ask_deps(settings, None, None, None)
-    assert (deps.budget, deps.max_turns, deps.needs, deps.plain) == (graphs.TEAM_BUDGET, 20, 1, False)
+    deps = ask_graph.ask_deps(settings, None, None, None)
+    assert (deps.budget, deps.max_turns, deps.needs, deps.plain) == (ask_graph.TEAM_BUDGET, 20, 1, False)
     assert deps.v1_moves and deps.research_once  # the M4a pilot: v1's moves, and research once before writing
-    assert deps.instructions == (graphs.TEAM_INSTRUCTION.format(tasks=4, needs=1),)
-    plain = graphs.ask_deps(ask_settings(asked), None, None, None)
-    assert (plain.max_turns, plain.needs) == (graphs.MAX_LEAD_TURNS, None)
+    assert deps.instructions == (ask_graph.TEAM_INSTRUCTION.format(tasks=4, needs=1),)
+    plain = ask_graph.ask_deps(ask_settings(asked), None, None, None)
+    assert (plain.max_turns, plain.needs) == (ask_graph.MAX_LEAD_TURNS, None)
     assert plain.v1_moves and not plain.research_once

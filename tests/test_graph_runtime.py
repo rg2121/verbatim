@@ -424,7 +424,7 @@ def test_two_threads_in_one_file_see_nothing_of_each_other(tmp_path) -> None:
 
 
 def test_deleting_a_finished_run_clears_its_nested_graphs_too(tmp_path) -> None:
-    # What M3's graphs.run does once a run reaches a terminal state.
+    # What M3's runner.run does once a run reaches a terminal state.
     with checkpoints(tmp_path / "checkpoints.db") as saver:
         run(Deps(model=ScriptedModel(), script=Script(send_back=(1,))), saver=saver, thread="done")
         run(Deps(model=ScriptedModel()), saver=saver, thread="kept")

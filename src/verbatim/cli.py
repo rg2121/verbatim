@@ -1853,7 +1853,7 @@ def _ask(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     from contextlib import ExitStack
     from uuid import uuid4
 
-    from verbatim.agents import graphs
+    from verbatim.agents import runner
     from verbatim.agents.runtime import checkpoints
 
     if args.supervisor is not None:
@@ -1888,8 +1888,8 @@ def _ask(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     with (CorpusStore(args.state) as corpus, checkpoints(config.CHECKPOINTS_PATH) as saver,
           ExitStack() as held):
         if args.resume is not None:
-            thread = graphs.latest_thread(saver) if args.resume == LATEST_RUN else args.resume
-            saved = graphs.saved_settings(saver, thread) if thread else None
+            thread = runner.latest_thread(saver) if args.resume == LATEST_RUN else args.resume
+            saved = runner.saved_settings(saver, thread) if thread else None
             if saved is None:
                 raise SystemExit("error: no stopped run to resume" if thread is None
                                  else f"error: no stopped run {thread}")
@@ -1911,7 +1911,7 @@ def _go(corpus: CorpusStore, saver: Any, held: Any, thread: str, question: str, 
     """Run a v2 run asked with `settings` (an ask's or a team's) on `thread`, or go
     on with it, and show it: held before anything is recorded, so a run going on
     elsewhere is refused, not failed; recorded in the runs table as its command."""
-    from verbatim.agents import graphs
+    from verbatim.agents import ask_graph, runner
     from verbatim.agents.runtime import RunInProgress, holding
     from verbatim.agents.scoped import ScopedCorpus
 
@@ -1922,19 +1922,19 @@ def _go(corpus: CorpusStore, saver: Any, held: Any, thread: str, question: str, 
     if resumed:
         print(f"going on with run {thread}: {question}", file=sys.stderr)
     scope = ScopedCorpus(corpus)
-    deps = graphs.ask_deps(settings, scope, FastEmbedEmbedder(model_name=settings["model"]),
-                           RoleCompletion(settings["llm"]))
+    deps = ask_graph.ask_deps(settings, scope, FastEmbedEmbedder(model_name=settings["model"]),
+                              RoleCompletion(settings["llm"]))
     team = settings.get("team")
     with record_run(corpus, "team" if team else "ask", model=settings["model"], llm=settings["llm"],
                     passages=settings["passages"], thread=thread, resumed=resumed,
                     **({"tasks": team["tasks"]} if team else {})) as recorded:
         try:
-            outcome = graphs.run(question, deps, saver=saver, thread_id=thread, settings=settings, resume=resumed)
+            outcome = runner.run(question, deps, saver=saver, thread_id=thread, settings=settings, resume=resumed)
         except KeyboardInterrupt:
             print(f"\nstopped: go on with `verbatim ask --resume {thread}`", file=sys.stderr)
             raise SystemExit(130) from None
         drafts = outcome.state.get("drafts", [])
-        matches = graphs.shown_passages(scope, outcome)
+        matches = ask_graph.shown_passages(scope, outcome)
         evidence = describe_evidence(corpus, question, matches, subject=outcome.state.get("subject"),
                                      closeness=outcome.state.get("closeness"))
         answer = outcome.answer
@@ -1963,7 +1963,7 @@ def team_settings(args: argparse.Namespace) -> dict[str, Any]:
 def _team_run(args: argparse.Namespace) -> None:
     """`verbatim team`: v2's Lead, asked to split the question into parts and
     research each, with a skeptic on what most needs testing, then the writer
-    (graphs.TEAM_INSTRUCTION). It is shown, saved and resumed as an ask is."""
+    (ask_graph.TEAM_INSTRUCTION). It is shown, saved and resumed as an ask is."""
     from contextlib import ExitStack
     from uuid import uuid4
 
@@ -1990,7 +1990,7 @@ def _gaps(args: argparse.Namespace) -> None:
     Prospector and Falsifiers, the verdicts by code (I6), and a hidden paper out of
     every agent's reach (I11). Shown as v1 shows them, led by the run's mark when it
     is not complete (I2), then which agents worked and what it cost (I5)."""
-    from verbatim.agents import graphs
+    from verbatim.agents import gaps_graph, runner
     from verbatim.agents.scoped import ScopedCorpus
     from verbatim.gaps import REFUTED, STANDS, Effort, Finding, Gap, render
 
@@ -1999,10 +1999,10 @@ def _gaps(args: argparse.Namespace) -> None:
             scope = ScopedCorpus(corpus, args.hide)
         except ValueError as error:  # v1 hid a paper the corpus does not hold, which hid nothing
             raise SystemExit(f"error: {error}") from None
-        deps = graphs.gaps_deps(gaps_settings(args), scope, FastEmbedEmbedder(model_name=args.model),
-                                RoleCompletion(args.llm))
+        deps = gaps_graph.gaps_deps(gaps_settings(args), scope, FastEmbedEmbedder(model_name=args.model),
+                                    RoleCompletion(args.llm))
         with record_run(corpus, "gaps", topic=args.topic, limit=args.limit, llm=args.llm) as recorded:
-            outcome = graphs.run(args.topic, deps)
+            outcome = runner.run(args.topic, deps)
             found, rejected = outcome.state.get("findings", []), outcome.state.get("rejected", [])
             recorded.record(status=outcome.status, proposed=len(found),
                             refuted=sum(item.verdict == REFUTED for item in found),
@@ -2049,7 +2049,7 @@ def _report(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     from contextlib import ExitStack
     from uuid import uuid4
 
-    from verbatim.agents import graphs
+    from verbatim.agents import runner
     from verbatim.agents.runtime import checkpoints
 
     if args.supervisor is not None:
@@ -2078,8 +2078,8 @@ def _report(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     with (CorpusStore(args.state) as corpus, checkpoints(config.CHECKPOINTS_PATH) as saver,
           ExitStack() as held):
         if args.resume is not None:
-            thread = graphs.latest_thread(saver, "report") if args.resume == LATEST_RUN else args.resume
-            saved = graphs.saved_settings(saver, thread, "report") if thread else None
+            thread = runner.latest_thread(saver, "report") if args.resume == LATEST_RUN else args.resume
+            saved = runner.saved_settings(saver, thread, "report") if thread else None
             if saved is None:
                 raise SystemExit("error: no stopped report to resume" if thread is None
                                  else f"error: no stopped report {thread}")
@@ -2097,8 +2097,8 @@ def _write_report(corpus: CorpusStore, saver: Any, held: Any, thread: str, topic
     """Write a report asked with `settings` on `thread`, or go on with it, and show
     it: held before anything is recorded, so one going on elsewhere is refused, not
     failed; recorded in the runs table as `report`. Each section has a model client
-    of its own (graphs.ReportDeps)."""
-    from verbatim.agents import graphs
+    of its own (report_graph.ReportDeps)."""
+    from verbatim.agents import report_graph, runner
     from verbatim.agents.runtime import RunInProgress, holding
     from verbatim.agents.scoped import ScopedCorpus
     from verbatim.report import render_markdown
@@ -2119,13 +2119,13 @@ def _write_report(corpus: CorpusStore, saver: Any, held: Any, thread: str, topic
         elif name == "sent_back":
             print("  going back to section " + ", ".join(str(index + 1) for index in data["sections"]), flush=True)
 
-    deps = graphs.report_deps(settings, ScopedCorpus(corpus), FastEmbedEmbedder(model_name=settings["model"]),
-                              RoleCompletion(settings["llm"]), lambda index: RoleCompletion(settings["llm"]),
-                              progress=progress)
+    deps = report_graph.report_deps(settings, ScopedCorpus(corpus), FastEmbedEmbedder(model_name=settings["model"]),
+                                    RoleCompletion(settings["llm"]), lambda index: RoleCompletion(settings["llm"]),
+                                    progress=progress)
     with record_run(corpus, "report", model=settings["model"], llm=settings["llm"], sections=settings["sections"],
                     agents=settings["agents"], thread=thread, resumed=resumed) as recorded:
         try:
-            outcome = graphs.run(topic, deps, saver=saver, thread_id=thread, settings=settings, resume=resumed)
+            outcome = runner.run(topic, deps, saver=saver, thread_id=thread, settings=settings, resume=resumed)
         except KeyboardInterrupt:
             print(f"\nstopped: go on with `verbatim report --resume {thread}`", file=sys.stderr)
             raise SystemExit(130) from None
@@ -2141,7 +2141,8 @@ def _write_report(corpus: CorpusStore, saver: Any, held: Any, thread: str, topic
         if outcome.status == ERROR:
             print(lead)
         else:
-            document = render_markdown(graphs.as_report(outcome, corpus), ledger=graphs.ReportTrace(outcome))
+            document = render_markdown(report_graph.as_report(outcome, corpus),
+                                       ledger=report_graph.ReportTrace(outcome))
             document = f"{lead}\n\n{document}" if lead else document
             if out is not None:
                 out.parent.mkdir(parents=True, exist_ok=True)
@@ -2164,12 +2165,12 @@ def _list_stopped(state: Path, kind: str = "ask") -> None:
     """The runs of this kind stopped short, the latest first: id, when last saved,
     what they spent, their question or topic, and the corpus each read when it is
     not `state` (or that it is not known, for a run saved before runs kept it)."""
-    from verbatim.agents import graphs
+    from verbatim.agents import runner
     from verbatim.agents.runtime import checkpoints
 
     noun = "report" if kind == "report" else "run"
     with checkpoints(config.CHECKPOINTS_PATH) as saver:
-        found = graphs.stopped(saver, kind)
+        found = runner.stopped(saver, kind)
     if not found:
         print(f"no stopped {noun}s")
         return
@@ -2186,13 +2187,13 @@ def _list_stopped(state: Path, kind: str = "ask") -> None:
 
 def _discard_stopped(threads: Sequence[str]) -> None:
     """Delete stopped runs; a run going on in another process is refused."""
-    from verbatim.agents import graphs
+    from verbatim.agents import runner
     from verbatim.agents.runtime import RunInProgress, checkpoints
 
     with checkpoints(config.CHECKPOINTS_PATH) as saver:
         for thread in threads:
             try:
-                graphs.discard(saver, thread)
+                runner.discard(saver, thread)
             except (RunInProgress, ValueError) as error:
                 raise SystemExit(f"error: {error}") from None
             print(f"discarded {thread}")
@@ -2247,7 +2248,7 @@ def _team(ledger: Sequence[Step]) -> str:
 
 def _team_line(outcome: Any) -> str:
     """Which agents made the run's calls, and how many more its stopped sessions
-    made in nodes that never finished (graphs.Outcome.lost)."""
+    made in nodes that never finished (runner.Outcome.lost)."""
     lost = len(outcome.lost)
     return _team(outcome.ledger) + (f"; {lost} more call{'s' if lost != 1 else ''} made in a session that stopped"
                                      if lost else "")

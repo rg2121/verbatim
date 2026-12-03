@@ -25,7 +25,8 @@ from test_ask_graph import (  # noqa: F401  (store is a fixture)
 )
 from verbatim.agents import toolbox
 from verbatim.agents.contract import COMPLETE
-from verbatim.agents.graphs import Deps, run
+from verbatim.agents.ask_graph import Deps
+from verbatim.agents.runner import run
 from verbatim.agents.protocol import ProtocolError, parse_step
 from verbatim.agents.react import build_agent, render
 from verbatim.agents.roster import RESEARCHER, SKEPTIC

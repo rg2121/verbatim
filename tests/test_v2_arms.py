@@ -32,7 +32,7 @@ import v2_arms  # noqa: E402
 from test_ask_graph import FIRST, GOOD, QUESTION, SECOND, Embedder, Model, cite  # noqa: E402
 from test_cli_ask import DECLINED, ask, chunk_of, corpus  # noqa: E402, F401
 from verbatim import config  # noqa: E402
-from verbatim.agents import graphs  # noqa: E402
+from verbatim.agents import ask_graph, runner  # noqa: E402
 from verbatim.agents.runtime import checkpoints, threads  # noqa: E402
 from verbatim.contracts import Budget  # noqa: E402
 from verbatim.answers import FormatError  # noqa: E402
@@ -136,13 +136,13 @@ def test_the_worker_asks_exactly_as_verbatim_ask_does(corpus: Path, worker, monk
     replies = ("Machine translation results", cite(f"{GOOD} [1].", (1, first, GOOD)))
     by_cli, by_worker = Model(*replies), Named(*replies)
     asked: list = []
-    real = graphs.run
+    real = runner.run
 
     def recording(question, deps, **options):
         asked.append((question, options["settings"], deps.budget, deps.search, deps.retrieval, deps.steps))
         return real(question, deps, **options)
 
-    monkeypatch.setattr(graphs, "run", recording)
+    monkeypatch.setattr(runner, "run", recording)
     ask(monkeypatch, corpus, by_cli, QUESTION)
     record = answer(worker, by_worker)
     assert record["status"] == "complete"
@@ -208,7 +208,7 @@ def test_each_attempt_at_a_case_is_a_run_of_its_own(corpus: Path, worker) -> Non
 def test_inspect_is_counted_with_whether_anything_but_accepting_followed(corpus: Path, worker, monkeypatch, replies,
                                                                        budget, decisions, inspect) -> None:
     if budget is not None:
-        monkeypatch.setattr(graphs, "ASK_BUDGET", budget)
+        monkeypatch.setattr(ask_graph, "ASK_BUDGET", budget)
     first = chunk_of(corpus, FIRST)
     drafts = {"DRAFT": cite(f"{GOOD} [1].", (1, first, GOOD)), "DECLINE": DECLINED,
               "UNREADABLE": FormatError("no", "an answer")}
@@ -236,7 +236,7 @@ def test_the_verifiers_decisions_on_failed_checks_are_counted_and_each_attempt_k
 
 
 def test_a_failed_citation_the_verifier_never_saw_is_counted_undecided(corpus: Path, worker, monkeypatch) -> None:
-    monkeypatch.setattr(graphs, "ASK_BUDGET", Budget(max_calls=12, max_attempts=1))  # no repair could follow
+    monkeypatch.setattr(ask_graph, "ASK_BUDGET", Budget(max_calls=12, max_attempts=1))  # no repair could follow
     record = answer(worker, Named("Machine translation results", failed_draft(corpus), "FINAL: 1"))
     assert record["status"] == "complete" and record["verifier_decisions"] == {"undecided": 1}
 
@@ -860,13 +860,13 @@ def test_the_worker_runs_a_teams_case_exactly_as_verbatim_team_does(corpus: Path
     replies = ("Machine translation results", *RESEARCH, cite(f"{GOOD} [1].", (1, first, GOOD)))
     by_cli, by_worker = Model(*replies), Named(*replies)
     asked: list = []
-    real = graphs.run
+    real = runner.run
 
     def recording(question, deps, **options):
         asked.append((options["settings"], deps.budget, deps.instructions, deps.max_turns, deps.needs, deps.plain))
         return real(question, deps, **options)
 
-    monkeypatch.setattr(graphs, "run", recording)
+    monkeypatch.setattr(runner, "run", recording)
     team(monkeypatch, corpus, by_cli, "how do the two compare?")
     capsys.readouterr()
     worker.script["model"] = by_worker
