@@ -210,44 +210,6 @@ class Completion(Protocol):
         ...
 
 
-class OllamaToolCaller:
-    """Picks a tool with Ollama's native tool calling, or None when none is chosen."""
-
-    def __init__(self, model: str | None = None, *, host: str | None = None,
-                 timeout: float | None = None) -> None:
-        self._client = OllamaCompletion(model, host=host, timeout=timeout)
-
-    @property
-    def model(self) -> str:
-        return self._client.model
-
-    @property
-    def usage(self) -> "Usage":
-        """This caller's model calls and tokens."""
-        return self._client.usage
-
-    def choose_tool(self, system, messages, tools):
-        body = self._client._post(
-            "/api/chat",
-            {
-                "model": self._client.model,
-                "stream": False,
-                "tools": [{"type": "function", "function": tool} for tool in tools],
-                "messages": [{"role": "system", "content": system}, *messages],
-            },
-        )
-        # A routing turn is a model call, so it is counted.
-        self._client.usage.record(body)
-        for call in body.get("message", {}).get("tool_calls") or []:
-            function = call.get("function", {})
-            arguments = function.get("arguments")
-            if isinstance(arguments, str):
-                arguments = json.loads(arguments)
-            if function.get("name"):
-                return function["name"], (arguments or {})
-        return None
-
-
 class OllamaCompletion:
     """A model served by Ollama, local or `-cloud`.
 

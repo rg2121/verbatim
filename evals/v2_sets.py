@@ -275,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
         write_once(SETS["reports-b"][0], TOPICS_HEADER, [{"topic": t} for t in sealed])
         print(f"reports-a: {first}\nreports-b (sealed): {len(sealed)} topics")
     else:
-        from v1_arms import model_digests
+        from v2_arms import model_digests
 
         missing = [name for name, (path, _) in SETS.items() if not path.exists()]
         if missing:

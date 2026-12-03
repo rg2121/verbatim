@@ -38,14 +38,11 @@ def test_the_eval_scripts_share_one_sign_test() -> None:
     import conversation_arms
     import paired_bootstrap
     import tables_ab
-    import three_arm
 
     assert tables_ab.sign_test is significance.sign_test
     assert conversation_arms.sign_test is significance.sign_test
     assert paired_bootstrap.sign_test is significance.paired_sign_test
-    assert three_arm.sign_test is significance.paired_sign_test
     assert paired_bootstrap.ci is significance.bootstrap_ci
-    assert three_arm.ci is significance.bootstrap_ci
 
 
 def rows(ranks: list[int | None], prefix: str = "q") -> list[dict]:

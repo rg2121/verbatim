@@ -1,8 +1,6 @@
-"""Answering a compound question in parts, behind `ask --plan`.
-
-A model splits the question, each part is retrieved separately, and one answer
-is written over the union through the verified-citation path. Off by default:
-splitting can also dilute a question that never needed it.
+"""A compound question in parts: the plan's parser, which a report's plan uses, and
+the split and per-part search `verbatim eval` measures (hybrid+plan). v1's `ask
+--plan` loop over them is gone (M7c): v2's `--plan` asks its Lead to split.
 """
 
 from __future__ import annotations
@@ -10,7 +8,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from verbatim.answers import Answer, Completion, answer_from_matches
 from verbatim.corpus import ChunkMatch, CorpusStore
 from verbatim.embedding import Embedder
 from verbatim.expansion import strip_list_marker
@@ -100,29 +97,3 @@ def gather_within_budget(
         max_per_paper=max_per_paper, **search_options,
     )[:passages]
 
-
-def research(
-    corpus: CorpusStore,
-    embedder: Embedder,
-    completion: Completion,
-    complete_text: Callable[[str, str], str],
-    question: str,
-    *,
-    max_parts: int = 3,
-    passages: int = 8,
-    max_per_paper: int | None = 2,
-    **search_options: Any,
-) -> tuple[Answer, list[str], list[ChunkMatch]]:
-    """Answer a question by parts, returning the answer, the plan and the passages.
-
-    The plan is shown to the reader; the passages let the caller run the same
-    checks as the single-step path.
-    """
-    parts = plan_subquestions(complete_text, question, max_parts=max_parts)
-    # The budget is shared by the parts actually planned, so a question left
-    # whole gets every passage, as plain `ask` does.
-    matches = gather_within_budget(
-        corpus, embedder, parts, passages=passages,
-        max_per_paper=max_per_paper, **search_options,
-    )
-    return answer_from_matches(corpus, completion, question, matches), parts, matches

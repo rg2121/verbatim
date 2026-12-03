@@ -19,7 +19,48 @@ from verbatim.gaps import (
     propose_gaps,
 )
 
-from test_orchestrator import StubEmbedder, cite, flux_corpus
+from helpers import corpus_with
+from verbatim.corpus import EmbeddingModel
+from verbatim.embedding import embed_pending
+
+
+class StubEmbedder:
+    """Text is close to text that shares its subject word, flux or charge."""
+
+    def __init__(self) -> None:
+        self.model = EmbeddingModel(model_id="stub", dimensions=3, normalized=True, revision="v0")
+
+    def _vector(self, text: str) -> list[float]:
+        lowered = text.lower()
+        raw = [float("flux" in lowered), float("charge" in lowered), 0.0]
+        norm = sum(v * v for v in raw) ** 0.5 or 1.0
+        return [v / norm for v in raw]
+
+    def embed_passages(self, texts):
+        return [self._vector(t) for t in texts]
+
+    def embed_query(self, text):
+        return self._vector(text)
+
+
+def flux_corpus(tmp_path: Path):
+    corpus = corpus_with(
+        tmp_path,
+        {
+            "2608.11111v1": ("Flux Paper", ["Magnetic flux threads the ring."]),
+            "2608.22222v1": ("Charge Paper", ["Charge moves along the wire."]),
+        },
+    )
+    embed_pending(corpus, StubEmbedder())
+    return corpus
+
+
+def cite(chunk_id: str, quote: str) -> dict:
+    return {
+        "relevant": True,
+        "answer": "Claim [1].",
+        "citations": [{"marker": 1, "chunk_id": chunk_id, "quoted_text": quote}],
+    }
 
 
 @pytest.mark.parametrize(

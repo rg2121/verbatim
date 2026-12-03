@@ -1,22 +1,17 @@
-from pathlib import Path
 
 from verbatim import config
 
 
 from verbatim.answers import Answer
 from verbatim.citations import Citation
-from verbatim.corpus import EmbeddingModel
-from verbatim.embedding import embed_pending
 from verbatim.quotations import QuotationProblem
 from verbatim.report import (
     Report,
     ReportSection,
-    build_report,
     plan_sections,
     render_markdown,
 )
 
-from helpers import corpus_with
 
 
 def test_plan_sections_parses_lines_and_survives_a_dead_model() -> None:
@@ -49,116 +44,6 @@ def test_a_section_that_starts_with_a_number_keeps_it() -> None:
         "2024 results on retrieval augmentation",
         "1.58-bit ternary weights",
     ]
-
-
-class StubEmbedder:
-    def __init__(self) -> None:
-        self.model = EmbeddingModel(
-            model_id="stub", dimensions=3, normalized=True, revision="v0"
-        )
-
-    def _vector(self, text: str) -> list[float]:
-        lowered = text.lower()
-        raw = [
-            float("flux" in lowered),
-            float("charge" in lowered),
-            float("plant" in lowered),
-        ]
-        norm = sum(value * value for value in raw) ** 0.5 or 1.0
-        return [value / norm for value in raw]
-
-    def embed_passages(self, texts):
-        return [self._vector(text) for text in texts]
-
-    def embed_query(self, text):
-        return self._vector(text)
-
-
-class ScriptedAnswers:
-    """Answers each section with the payload scripted for its question."""
-
-    def __init__(self, by_question: dict[str, dict]) -> None:
-        self.by_question = by_question
-        self.judged = 0
-
-    def complete(self, system, user, schema):
-        for question, payload in self.by_question.items():
-            if question in user:
-                return payload
-        raise AssertionError(f"no scripted answer matches prompt: {user[:80]}")
-
-    def judge(self, system, user):
-        self.judged += 1
-        return "the scripted subject"
-
-
-def test_build_report_writes_each_section_from_its_own_retrieval(tmp_path: Path) -> None:
-    with corpus_with(
-        tmp_path,
-        {
-            "2608.11111v1": ("Flux Paper", ["Magnetic flux threads the ring."]),
-            "2608.22222v1": ("Charge Paper", ["Charge moves along the wire."]),
-        },
-    ) as corpus:
-        embed_pending(corpus, StubEmbedder())
-        chunk_of = {c.arxiv_id: c for c in list(corpus.iter_chunks())}
-        completion = ScriptedAnswers(
-            {
-                "What is flux?": {
-                    "relevant": True,
-                    "answer": "Flux threads the ring [1].",
-                    "citations": [{
-                        "marker": 1,
-                        "chunk_id": chunk_of["2608.11111v1"].chunk_id,
-                        "quoted_text": "Magnetic flux threads the ring.",
-                    }],
-                },
-                "How does charge move?": {
-                    "relevant": True,
-                    "answer": "Charge moves along wires [1].",
-                    "citations": [{
-                        "marker": 1,
-                        "chunk_id": chunk_of["2608.22222v1"].chunk_id,
-                        "quoted_text": "Charge moves along the wire.",
-                    }],
-                },
-            }
-        )
-        built = build_report(
-            corpus,
-            StubEmbedder(),
-            completion,
-            lambda system, user: "What is flux?\nHow does charge move?",
-            "electromagnetism",
-        )
-
-    assert [s.heading for s in built.sections] == ["What is flux?", "How does charge move?"]
-    assert [s.answer.citations[0].arxiv_id for s in built.sections] == [
-        "2608.11111v1", "2608.22222v1",
-    ]
-    # One subject check per section, each carried on the section itself.
-    assert completion.judged == 2
-    assert all(s.subject == "the scripted subject" for s in built.sections)
-
-
-def test_a_section_the_corpus_cannot_support_says_so(tmp_path: Path) -> None:
-    # No embeddings and no shared keywords: retrieval genuinely finds nothing.
-    with corpus_with(
-        tmp_path, {"2608.11111v1": ("Flux Paper", ["Magnetic flux threads the ring."])}
-    ) as corpus:
-        completion = ScriptedAnswers({})
-        built = build_report(
-            corpus,
-            StubEmbedder(),
-            completion,
-            lambda system, user: "Photosynthesis in orchids?",
-            "orchid biology",
-        )
-
-    section = built.sections[0]
-    assert section.answer.declined
-    assert section.subject is None      # nothing retrieved, nothing to describe
-    assert completion.judged == 0
 
 
 def citation(chunk_id: str, arxiv_id: str) -> Citation:

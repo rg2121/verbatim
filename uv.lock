@@ -2388,11 +2388,6 @@ dependencies = [
     { name = "uvicorn" },
 ]
 
-[package.optional-dependencies]
-langgraph = [
-    { name = "langgraph" },
-]
-
 [package.dev-dependencies]
 dev = [
     { name = "mypy" },
@@ -2405,7 +2400,6 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.141.1" },
     { name = "fastembed", specifier = ">=0.8.0" },
     { name = "langgraph", specifier = ">=1.2,<2" },
-    { name = "langgraph", marker = "extra == 'langgraph'", specifier = ">=0.2" },
     { name = "langgraph-checkpoint-sqlite", specifier = ">=3.1,<4" },
     { name = "mcp", specifier = ">=2.3.0" },
     { name = "pydantic", specifier = ">=2.0" },
@@ -2415,7 +2409,6 @@ requires-dist = [
     { name = "sqlite-vec", specifier = ">=0.1.9" },
     { name = "uvicorn", specifier = ">=0.30" },
 ]
-provides-extras = ["langgraph"]
 
 [package.metadata.requires-dev]
 dev = [

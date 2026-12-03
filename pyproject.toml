@@ -31,11 +31,6 @@ dependencies = [
 [project.scripts]
 verbatim = "verbatim.cli:main"
 
-[project.optional-dependencies]
-langgraph = [
-    "langgraph>=0.2",
-]
-
 [dependency-groups]
 dev = [
   "mypy>=2.4,<2.5",

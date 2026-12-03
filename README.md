@@ -252,7 +252,7 @@ leave it - which one you use is your choice, visible in `OLLAMA_MODEL`.
 ## Development
 
 ```bash
-uv run --extra langgraph pytest    # the whole suite, offline, in a few seconds
+uv run pytest    # the whole suite, offline, in under a minute
 uv run verbatim eval --cases evals/gate.jsonl --state data/sample.db --min-mrr 0.90
 ```
 

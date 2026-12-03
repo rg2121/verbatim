@@ -13,10 +13,8 @@ import re
 from typing import Any
 
 from verbatim import config
-from verbatim.answers import Answer, Completion
+from verbatim.answers import Answer
 from verbatim.citations import render_bibliography
-from verbatim.corpus import CorpusStore
-from verbatim.embedding import Embedder
 from verbatim.quotations import quotations, sub_outside
 from verbatim.research import parse_plan_lines
 
@@ -62,42 +60,6 @@ def plan_sections(
     except (RuntimeError, OSError):
         return [topic]
     return parse_plan_lines(reply, min(max_sections, MAX_SECTIONS)) or [topic]
-
-
-def build_report(
-    corpus: CorpusStore,
-    embedder: Embedder,
-    completion: Completion,
-    complete_text: Callable[[str, str], str],
-    topic: str,
-    *,
-    max_sections: int = 4,
-    per_section: int = 6,
-    max_per_paper: int | None = 2,
-    use_compare: bool = False,
-    check_subject: bool = True,
-    on_section: Callable[[str, int, int], None] | None = None,
-) -> Report:
-    """Plan and write a review: the orchestrator with one rung and no retries."""
-    # Imported here: the orchestrator imports this module.
-    from verbatim.orchestrator import orchestrate
-
-    report, _ledger = orchestrate(
-        corpus,
-        embedder,
-        completion,
-        complete_text,
-        topic,
-        caller=None,
-        max_sections=max_sections,
-        per_section=per_section,
-        max_per_paper=max_per_paper,
-        workers=1,
-        check_subject=check_subject,
-        ladder=("compare",) if use_compare else ("hybrid",),
-        on_section=on_section,
-    )
-    return report
 
 
 def render_markdown(
