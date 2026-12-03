@@ -152,11 +152,13 @@ def recording(log: Log, name: str, real):
 
 
 def patch_clients(monkeypatch, log: Log, module) -> None:
-    """Swap the client classes `module` builds for scripted ones logging into `log`."""
+    """Swap the client classes `module` builds for scripted ones logging into `log`
+    (the CLI no longer builds a tool caller: only v1's report --agents did)."""
     monkeypatch.setattr(module, "FastEmbedEmbedder", embedder_class(log))
     monkeypatch.setattr(module, "RoleCompletion", scripted(log, "roles"))
     monkeypatch.setattr(module, "OllamaCompletion", scripted(log, "plain"))
-    monkeypatch.setattr(module, "OllamaToolCaller", scripted(log, "tools"))
+    if hasattr(module, "OllamaToolCaller"):
+        monkeypatch.setattr(module, "OllamaToolCaller", scripted(log, "tools"))
 
 
 @pytest.fixture
@@ -224,29 +226,26 @@ def test_team_makes_v1s_team_calls_with_the_clis_defaults(corpus_path, monkeypat
     assert result["passages"]
 
 
-def test_report_makes_the_calls_report_agents_makes(corpus_path, monkeypatch) -> None:
-    import verbatim.cli as cli
+def test_report_makes_v1s_report_agents_calls_with_the_clis_defaults(corpus_path, monkeypatch) -> None:
+    # On the v2 branch the CLI's report writes through v2's report graph (M5), so the
+    # worker is no longer compared with it here. That it makes the CLI's calls was shown
+    # at the pinned commit, where the v1 arm runs (this test there); here it still runs
+    # v1's orchestrator as `report --agents` did, with the defaults it copied.
     import verbatim.orchestrator as orchestrator
-
-    real = orchestrator.orchestrate
-    via_cli = Log()
-    patch_clients(monkeypatch, via_cli, cli)
-    monkeypatch.setattr(orchestrator, "orchestrate", recording(via_cli, "orchestrate", real))
-    run_cli(monkeypatch, ["report", "transmon coherence", "--agents",
-                          "--state", str(corpus_path)])
 
     via_worker = Log()
     patch_clients(monkeypatch, via_worker, v1_arms)
-    monkeypatch.setattr(v1_arms, "orchestrate", recording(via_worker, "orchestrate", real))
+    monkeypatch.setattr(v1_arms, "orchestrate", recording(via_worker, "orchestrate", orchestrator.orchestrate))
     with CorpusStore(corpus_path) as corpus:
         result = worker(corpus).report({"topic": "transmon coherence"})
 
-    assert via_cli.calls and via_worker.calls == via_cli.calls
-    # The CLI prints progress through on_section and the worker stays quiet;
-    # both pass a callable, which is all `shape` keeps.
-    assert via_worker.library == via_cli.library
-    assert Counter(via_worker.inits) == Counter(via_cli.inits)
-    assert result["sections"] and all(s["attempts"] for s in result["sections"])
+    [(name, _, options)] = via_worker.library
+    kept = ("max_sections", "per_section", "max_per_paper", "workers", "critic", "supervisor")
+    assert name == "orchestrate" and {key: value for key, value in options if key in kept} == {
+        "max_sections": v1_arms.REPORT_SECTIONS, "per_section": v1_arms.REPORT_PASSAGES,
+        "max_per_paper": v1_arms.REPORT_MAX_PER_PAPER, "workers": v1_arms.REPORT_WORKERS, "critic": False,
+        "supervisor": "builtin"}
+    assert via_worker.calls and result["sections"] and all(s["attempts"] for s in result["sections"])
 
 
 def test_gaps_falsifies_a_frozen_claim_as_the_cli_falsifies_a_proposed_one(
@@ -430,7 +429,8 @@ def test_the_cli_defaults_the_worker_copies_are_still_the_cli_defaults() -> None
     assert (report.sections, report.passages, report.max_per_paper, report.workers) == (
         v1_arms.REPORT_SECTIONS, v1_arms.REPORT_PASSAGES, v1_arms.REPORT_MAX_PER_PAPER,
         v1_arms.REPORT_WORKERS)
-    assert not report.critic and report.supervisor == "builtin"
+    # v2's report refuses --supervisor; the worker passes v1's default, "builtin".
+    assert not report.critic
     assert gaps_args.queries == v1_arms.GAPS_QUERIES and gaps_args.hide == []
     assert ask.passages == config.ASK_PASSAGES
     assert ask.max_per_paper == config.ASK_MAX_PER_PAPER

@@ -48,21 +48,6 @@ def test_a_blank_paper_in_graph_is_an_error_not_a_traceback(monkeypatch, tmp_pat
         run()
 
 
-def test_use_compare_with_agents_is_refused_rather_than_ignored(monkeypatch) -> None:
-    """The audit's complaint: a flag argparse accepts and the code drops."""
-    monkeypatch.setattr(
-        "sys.argv", ["verbatim", "report", "a topic", "--agents", "--use-compare"]
-    )
-
-    with pytest.raises(SystemExit) as raised:
-        run()
-
-    message = str(raised.value)
-    assert "--use-compare has no effect with --agents" in message
-    # Refused before anything expensive is built: no model, no corpus, no ONNX.
-    assert "shape router" in message
-
-
 def test_the_cost_footer_reports_what_the_backend_counted() -> None:
     class Counted:
         usage = Usage()

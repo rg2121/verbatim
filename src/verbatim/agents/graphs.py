@@ -137,8 +137,9 @@ from verbatim.agents.state import (
     spent,
 )
 from verbatim.answers import Answer, answer_from_payload, subject_check, verify_quote
-from verbatim.contracts import Budget
+from verbatim.contracts import Budget, Gathered
 from verbatim.corpus import ChunkMatch, CorpusStore
+from verbatim.critique import critique
 from verbatim.evidence import describe_evidence
 from verbatim.reflection import passage_texts
 from verbatim.report import Report, ReportSection, plan_sections
@@ -743,18 +744,22 @@ def _limits(meter: Metered, deadline: Deadline, attempts: int | None, research: 
 SECTION_BUDGET = ASK_BUDGET  # a section is a plain ask, on at most its share of the report's budget
 SECOND_ROUND_BUDGET = DEEP_BUDGET  # a section that ended incomplete goes back once, on ask --deep's budget
 SECOND_ROUND_MIN = 2  # the fewest calls a section is written in: the subject check and the writer
+CRITIC_INSTRUCTION = ("The opening passages mention none of: {subjects}. Research each (a researcher step with "
+                      "a BRIEF of its own) before the writer writes.")  # report --critic, on a section sent back
 
 
 @dataclass
 class ReportDeps:
     """A report run's context, never checkpointed: whoever resumes a run supplies
-    it. `model` makes the Editor's call, v1's planning call. `section_model(index)`
-    gives each section a client of its own: Metered counts a call by reading its
-    client's counters before and after it, so two sections running at once on one
-    client would each count the other's. `search`, `retrieval` and
-    `subject_check` are each section's, as Deps holds them; `sections` is how
-    many the Editor may plan, `workers` how many run at once, and `sink` the
-    run's log of ledger steps, which graphs.run gives each run."""
+    it. `model` makes the Editor's call, v1's planning call, and the critic's.
+    `section_model(index)` gives each section a client of its own: Metered counts a
+    call by reading its client's counters before and after it, so two sections
+    running at once on one client would each count the other's. `search`,
+    `retrieval` and `subject_check` are each section's, as Deps holds them;
+    `sections` is how many the Editor may plan, `workers` how many run at once,
+    and `sink` the run's log of ledger steps, which graphs.run gives each run. The
+    budget's max_attempts caps the rounds of sections written; `deep` writes every
+    round on ask --deep's budget, and `critic` runs v1's critic on each section."""
 
     scope: ScopedCorpus
     embedder: Any
@@ -767,7 +772,42 @@ class ReportDeps:
     budget: Budget = field(default_factory=Budget)
     deadline: Deadline = field(default_factory=Deadline)
     workers: int = 1  # v1's --workers
+    deep: bool = False  # v1's --agents: the larger section budget
+    critic: bool = False  # v1's --critic
+    # Told each report event as it happens (the CLI's progress lines). Not LangGraph's
+    # stream: a streamed run's waiter takes a thread of the pool --workers sizes.
+    progress: Callable[[str, dict[str, Any]], None] | None = None
     sink: list[Step] | None = None
+
+
+def report_deps(settings: Mapping[str, Any], scope: ScopedCorpus, embedder: Any, model: Any,
+                section_model: Callable[[int], Any],
+                progress: Callable[[str, dict[str, Any]], None] | None = None) -> ReportDeps:
+    """A report run's context from how it was asked: report's flags as plain values
+    (the CLI's settings, which a stopped report keeps, so a resumed one is rebuilt
+    the same). A section searches as v1's report searches one, with --passages,
+    --max-per-paper and --use-compare; --max-tokens and --max-seconds bound the run,
+    and --max-attempts the rounds of sections it writes, as v1's bounded the
+    attempts across all sections; --agents writes every round on ask --deep's
+    budget, and --critic sends back a section whose passages leave a subject of its
+    heading uncovered, its Lead told to research it."""
+    ranking = {**default_search_options(), "use_compare": settings["use_compare"]}
+    return ReportDeps(scope=scope, embedder=embedder, model=model, section_model=section_model,
+                      search={"limit": settings["passages"], "max_per_paper": settings["max_per_paper"], **ranking},
+                      retrieval={**ranking, "include_references": False},
+                      subject_check=not settings["no_subject_check"], sections=settings["sections"],
+                      budget=Budget(max_tokens=settings["max_tokens"], max_seconds=settings["max_seconds"],
+                                    max_attempts=settings["max_attempts"]),
+                      workers=settings["workers"], deep=settings["agents"], critic=settings["critic"],
+                      progress=progress)
+
+
+def _tell(deps: ReportDeps, event: str, **fields: Any) -> None:
+    """A report event, for whoever streams the run (the web page) and whoever asked
+    to be told (ReportDeps.progress)."""
+    get_stream_writer()({"event": event, **fields})
+    if deps.progress is not None:
+        deps.progress(event, fields)
 
 
 class ReportState(TypedDict, total=False):
@@ -783,18 +823,21 @@ class ReportState(TypedDict, total=False):
 
 
 class SectionBrief(TypedDict):
-    """What the Editor sends a section: plain values and a record, never a tuple."""
+    """What the Editor or the review sends a section: plain values and a record,
+    never a tuple. `instructions` are what its Lead is asked, which has it asked
+    first (report --critic)."""
 
     index: int
     heading: str
     round: int
     allowance: Allowance
+    instructions: list[str]
 
 
 def editor(state: ReportState, runtime: Runtime[ReportDeps]) -> Command:
     """The plan, by v1's own call (report.plan_sections: v1's prompt and parser, and
-    the topic alone if the call fails), then a section for each heading, each with
-    an equal share of what the budget has left."""
+    the topic alone if the call fails), then a section for each heading, as many as
+    the rounds the budget allows, each with an equal share of what it has left."""
     deps = runtime.context
     ledger = state.get("ledger", [])
     meter = Metered(deps.model, shares(deps.budget, ledger, 1)[0], deps.deadline, "editor", position(),
@@ -803,10 +846,14 @@ def editor(state: ReportState, runtime: Runtime[ReportDeps]) -> Command:
         plan = plan_sections(meter.complete_text, state["topic"], max_sections=deps.sections)
     except OutOfBudget as stop:
         return _finish(BUDGET_EXHAUSTED, {"ledger": meter.steps}, _out_of(deps, [*ledger, *meter.steps], stop))
-    allowances = shares(deps.budget, [*ledger, *meter.steps], len(plan))
-    get_stream_writer()({"event": "planned", "sections": plan})
-    return Command(goto=[Send("section_team", SectionBrief(index=index, heading=heading, round=0, allowance=share))
-                         for index, (heading, share) in enumerate(zip(plan, allowances, strict=True))],
+    sent = plan[:deps.budget.max_attempts]  # a slice to None is the whole plan
+    _tell(deps, "planned", sections=plan)
+    if not sent:
+        return Command(goto="finalize", update={"plan": plan, "ledger": meter.steps})
+    allowances = shares(deps.budget, [*ledger, *meter.steps], len(sent))
+    return Command(goto=[Send("section_team", SectionBrief(index=index, heading=heading, round=0, allowance=share,
+                                                           instructions=[]))
+                         for index, (heading, share) in enumerate(zip(sent, allowances, strict=True))],
                    update={"plan": plan, "ledger": meter.steps})
 
 
@@ -819,30 +866,32 @@ def section_team(brief: SectionBrief, runtime: Runtime[ReportDeps]) -> dict[str,
     deps = runtime.context
     at = position(branch=brief["index"])
     taken: list[Step] = []
-    get_stream_writer()({"event": "working", "index": brief["index"], "heading": brief["heading"]})
+    _tell(deps, "working", index=brief["index"], heading=brief["heading"])
     try:
         with deps.scope.for_thread() as scope:
-            state = build_ask().invoke({"question": brief["heading"], "settings": {}},
-                                       context=section_deps(deps, scope, brief, taken))
+            state = ANSWER.invoke({"question": brief["heading"], "settings": {}},
+                                  context=section_deps(deps, scope, brief, taken))
     finally:
         _log(deps, *(_under(at, step) for step in taken))
     result = section_result(brief, state)
-    get_stream_writer()({"event": "section", "index": result.index, "heading": result.heading,
-                         "status": result.status})
+    _tell(deps, "section", index=result.index, heading=result.heading, status=result.status)
     return {"sections": [result], "ledger": [_under(at, step) for step in state.get("ledger", [])]}
 
 
 def section_deps(deps: ReportDeps, scope: ScopedCorpus, brief: SectionBrief, sink: list[Step]) -> Deps:
     """A section's context: a plain ask of its heading, taking v1's moves, with a
     model client of its own and the run's deadline, on the plain ask's budget, or
-    ask --deep's when it was sent back, or its share of the report's, whichever is
-    less."""
-    share, limits = brief["allowance"], SECOND_ROUND_BUDGET if brief["round"] else SECTION_BUDGET
+    ask --deep's when it was sent back or asked with --agents, or its share of the
+    report's, whichever is less. A section given instructions has its Lead asked
+    first, to read them."""
+    share = brief["allowance"]
+    limits = SECOND_ROUND_BUDGET if brief["round"] or deps.deep else SECTION_BUDGET
     budget = Budget(max_calls=_least(limits.max_calls, share.calls), max_tokens=_least(limits.max_tokens, share.tokens),
                     max_attempts=limits.max_attempts)
+    instructions = tuple(brief["instructions"])
     return Deps(scope=scope, embedder=deps.embedder, model=deps.section_model(brief["index"]), search=deps.search,
                 retrieval=deps.retrieval, subject_check=deps.subject_check, budget=budget, deadline=deps.deadline,
-                sink=sink, plain=True, v1_moves=True)
+                sink=sink, instructions=instructions, plain=not instructions, v1_moves=True)
 
 
 def section_result(brief: SectionBrief, state: Mapping[str, Any]) -> SectionResult:
@@ -886,20 +935,51 @@ def review(state: ReportState, runtime: Runtime[ReportDeps]) -> Command:
     """Code's review after each round (the M5 decisions): a section whose first
     round ended incomplete goes back once, as a fresh plain ask, as v1's report
     retries a section that failed, on ask --deep's budget or its share of what the
-    report has left. While time is left, as many go back, in plan order, as the
-    calls left can each write (SECOND_ROUND_MIN); then the report is finished."""
+    report has left. With --critic, v1's critic reads each complete first round,
+    and one whose passages leave a subject of its heading uncovered goes back too,
+    its Lead told to research it, as v1 retried such a section with another
+    search. While time is left, as many go back, in plan order, as the rounds left
+    allow and the calls left can each write (SECOND_ROUND_MIN); then the report is
+    finished."""
     deps = runtime.context
-    ledger = state.get("ledger", [])
-    back = [rounds[-1] for _, rounds in sorted(_rounds(state.get("sections", [])).items())
-            if rounds[-1].round == 0 and rounds[-1].status not in (COMPLETE, ABSTAINED)]
-    left = _calls_left(deps, ledger)
-    back = [] if deps.deadline.passed() else back if left is None else back[:left // SECOND_ROUND_MIN]
-    if not back:
+    ledger, sections = state.get("ledger", []), state.get("sections", [])
+    if any(section.round for section in sections):  # the sections sent back have been written
         return Command(goto="finalize")
-    get_stream_writer()({"event": "sent_back", "sections": [section.index for section in back]})
+    steps: list[Step] = []
+    critiqued: list[SectionResult] = []
+    back: list[tuple[SectionResult, list[str]]] = []
+    for latest in (rounds[-1] for _, rounds in sorted(_rounds(sections).items())):
+        if latest.status not in (COMPLETE, ABSTAINED):
+            back.append((latest, []))
+        elif deps.critic and latest.status == COMPLETE and latest.answer is not None:
+            meter = Metered(deps.model, shares(deps.budget, [*ledger, *steps], 1)[0], deps.deadline, "critic",
+                            position(branch=latest.index), sink=deps.sink)
+            with deps.scope.for_thread() as scope:  # a streamed run runs even one node on a thread of the pool
+                gathered = Gathered(latest.heading, tuple(passages_for(scope, latest.passages)), "hybrid")
+            try:
+                found = critique(latest.heading, latest.answer, gathered, complete_text=meter.complete_text)
+            except OutOfBudget:
+                steps += meter.steps
+                break
+            steps += meter.steps
+            critiqued.append(replace(latest, uncovered=found.unaddressed, conflicts=found.conflicts))
+            if found.unaddressed:
+                back.append((latest, [CRITIC_INSTRUCTION.format(subjects=", ".join(found.unaddressed))]))
+    left, rounds_left = _calls_left(deps, [*ledger, *steps]), deps.budget.max_attempts
+    if deps.deadline.passed():
+        back = []
+    if left is not None:
+        back = back[:left // SECOND_ROUND_MIN]
+    if rounds_left is not None:
+        back = back[:max(rounds_left - len(sections), 0)]
+    update = {"ledger": steps, "sections": critiqued}
+    if not back:
+        return Command(goto="finalize", update=update)
+    _tell(deps, "sent_back", sections=[section.index for section, _ in back])
+    allowances = shares(deps.budget, [*ledger, *steps], len(back))
     return Command(goto=[Send("section_team", SectionBrief(index=section.index, heading=section.heading, round=1,
-                                                           allowance=share))
-                         for section, share in zip(back, shares(deps.budget, ledger, len(back)), strict=True)])
+                                                           allowance=share, instructions=told))
+                         for (section, told), share in zip(back, allowances, strict=True)], update=update)
 
 
 def shown_round(rounds: Sequence[SectionResult]) -> SectionResult:
@@ -920,14 +1000,23 @@ def finish_report(state: ReportState, runtime: Runtime[ReportDeps]) -> dict[str,
     complete only if every section is complete or abstained; otherwise it takes its
     worst section's state, and says which sections ended so."""
     deps = runtime.context
-    shown = [recheck(deps.scope, shown_round(rounds))
-             for _, rounds in sorted(_rounds(state.get("sections", [])).items())]
+    rounds = _rounds(state.get("sections", []))
+    with deps.scope.for_thread() as scope:  # a streamed run runs even one node on a thread of the pool
+        shown = [recheck(scope, shown_round(rounds[index])) if index in rounds else _not_written(deps, index, heading)
+                 for index, heading in enumerate(state.get("plan", []))]
     status = state.get("status") or report_status(section.status for section in shown)
     reason = state.get("reason") or "; ".join(
         f'section {section.index + 1}, "{section.heading}", ended {section.status}: {section.reason}'
         for section in shown if section.status not in (COMPLETE, ABSTAINED))
-    get_stream_writer()({"event": "report", "status": status, "sections": len(shown)})
+    _tell(deps, "report", status=status, sections=len(shown))
     return {"status": status, "reason": reason, "shown": shown, "consistency": toolbox.report_consistency(shown)}
+
+
+def _not_written(deps: ReportDeps, index: int, heading: str) -> SectionResult:
+    """A section the report had no round left to write (--max-attempts)."""
+    limit = deps.budget.max_attempts
+    return SectionResult(index=index, heading=heading, status=BUDGET_EXHAUSTED,
+                         reason=f"the report's limit of {limit} section attempt{'s' * (limit != 1)} was reached")
 
 
 def _rounds(sections: Sequence[SectionResult]) -> dict[int, list[SectionResult]]:
@@ -979,6 +1068,11 @@ def build_ask(checkpointer: Any = None) -> Any:
     graph.add_edge(START, "opening")
     graph.add_edge("finalize", END)
     return graph.compile(checkpointer=checkpointer)
+
+
+# The answer graph each report section runs. Named here, at module level, so LangGraph
+# finds it inside section_team: a stopped report's state then holds its sections' too.
+ANSWER = build_ask()
 
 
 @dataclass(frozen=True)
@@ -1070,10 +1164,7 @@ def as_report(outcome: Outcome, corpus: CorpusStore) -> Report:
     report shows it, led by the section's mark when it is not complete (I2)."""
     sections = []
     for section in outcome.sections:
-        matches = [ChunkMatch(chunk=chunk, score=0.0, snippet="")
-                   for chunk in corpus.chunks_by_id(list(section.passages))]
-        told = describe_evidence(corpus, section.heading, matches, subject=section.subject,
-                                 closeness=section.closeness).lines(answered=section.answer is not None)
+        told = section_evidence(corpus, section)
         if mark := marking(section.status):
             told = [f"[{mark}] {section.reason.rstrip('.')}." if section.reason else f"[{mark}]", *told]
         sections.append(ReportSection(
@@ -1083,6 +1174,76 @@ def as_report(outcome: Outcome, corpus: CorpusStore) -> Report:
             evidence_lines=tuple(told)))
     return Report(topic=outcome.state.get("topic", ""), sections=sections,
                   generated_at=datetime.now(UTC).strftime("%Y-%m-%d"))
+
+
+def section_evidence(corpus: CorpusStore, section: SectionResult) -> list[str]:
+    """What a section rests on, as v1 accounts for an answer's evidence: the
+    passages it was answered from, or searched when it shows no answer."""
+    matches = [ChunkMatch(chunk=chunk, score=0.0, snippet="") for chunk in corpus.chunks_by_id(list(section.passages))]
+    return describe_evidence(corpus, section.heading, matches, subject=section.subject,
+                             closeness=section.closeness).lines(answered=section.answer is not None)
+
+
+@dataclass(frozen=True)
+class ReportTrace:
+    """How a report was made, for v1's render_markdown to end with, as it ends v1's
+    report --agents with its ledger: each section's rounds, with the state and model
+    calls of each and which one is shown, and what v1's critic found; then the
+    passages more than one section cites."""
+
+    outcome: Outcome
+
+    def render_markdown(self) -> str:
+        rounds, calls = _rounds(self.outcome.state.get("sections", [])), _round_calls(self.outcome.ledger)
+        lines = ["## How this review was made", "",
+                 "Each section was asked as a question of its own: searched, written, and every citation checked "
+                 "against its passage. A section that ended incomplete went back once on a larger budget, and of "
+                 "its rounds the one shown is the best by its counts. Every citation shown was checked again when "
+                 "the review was put together.", ""]
+        for section in self.outcome.sections:
+            answer = section.answer
+            lines.append(f"- **{section.heading}** - {marking(section.status) or COMPLETE}: "
+                         f"{_counted(len(answer.citations) if answer else 0, 'verified citation')} from "
+                         f"{_counted(answer.supporting_papers if answer else 0, 'paper')}")
+            for held in rounds.get(section.index, []):
+                shown = " (shown)" if held.round == section.round else ""
+                why = f": {held.reason}" if held.status != COMPLETE else ""
+                lines.append(f"  - round {held.round + 1}{shown}: {marking(held.status) or COMPLETE}, "
+                             f"{_counted(calls.get((held.index, held.round), 0), 'model call')}{why}")
+                if held.uncovered:
+                    lines.append("    - no passage covers: " + ", ".join(held.uncovered))
+                if held.conflicts:
+                    lines.append(f"    - {_counted(len(held.conflicts), 'pair')} of cited passages disagree")
+            if section.index not in rounds:
+                lines.append(f"  - not written: {section.reason}")
+        facts = self.outcome.state.get("consistency")
+        if facts is not None and facts.shared:
+            papers = {citation.chunk_id: citation.arxiv_id for section in self.outcome.sections if section.answer
+                      for citation in section.answer.citations}
+            lines.append("- Passages cited by more than one section: " + "; ".join(
+                f"arXiv:{papers[chunk_id]} (sections {_listed([str(index + 1) for index in indexes])})"
+                for chunk_id, indexes in facts.shared))
+        return "\n".join(lines)
+
+
+def _round_calls(ledger: Sequence[Step]) -> dict[tuple[int, int], int]:
+    """Each section round's model calls, by (plan index, round): a round's steps
+    are keyed where it ran, and a section's rounds ran in later steps of the run."""
+    by_step: dict[int, dict[Any, int]] = {}
+    for step in ledger:
+        if len(step.key) > 2 and step.key[1] == "section_team":
+            ran = by_step.setdefault(int(step.key[2]), {})
+            ran[step.key[0]] = ran.get(step.key[0], 0) + step.cost.calls
+    return {(index, number): count for index, ran in by_step.items()
+            for number, (_, count) in enumerate(sorted(ran.items()))}
+
+
+def _counted(number: int, noun: str) -> str:
+    return f"{number} {noun}{'s' * (number != 1)}"
+
+
+def _listed(items: Sequence[str]) -> str:
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
 
 
 def shown_passages(scope: ScopedCorpus, outcome: Outcome) -> list[ChunkMatch]:
@@ -1104,19 +1265,35 @@ def _steps_in(snapshot: StateSnapshot) -> list[Step]:
     return steps
 
 
-def saved_settings(saver: Any, thread_id: str) -> tuple[str, dict[str, Any]] | None:
-    """The question an unfinished run was asked and its settings, or None if the
-    thread holds no run."""
-    values = build_ask(saver).get_state({"configurable": {"thread_id": thread_id}}).values
-    if "question" not in values:
+REQUESTS = {"ask": "question", "report": "topic"}  # what each kind of run is asked, by the key its state keeps
+
+
+def kind_of(saver: Any, thread_id: str) -> str | None:
+    """Whether a thread holds an ask (a team run is one) or a report, read from its
+    latest checkpoint; None if it holds neither, or nothing."""
+    saved = saver.get_tuple({"configurable": {"thread_id": thread_id}})
+    values = saved.checkpoint["channel_values"] if saved is not None else {}
+    return next((kind for kind, key in REQUESTS.items() if key in values), None)
+
+
+def _graph(kind: str, saver: Any) -> Any:
+    return build_report(saver) if kind == "report" else build_ask(saver)
+
+
+def saved_settings(saver: Any, thread_id: str, kind: str = "ask") -> tuple[str, dict[str, Any]] | None:
+    """What an unfinished run of this kind was asked, its question or topic, and
+    its settings; None if the thread holds no such run."""
+    if kind_of(saver, thread_id) != kind:
         return None
-    return values["question"], dict(values.get("settings") or {})
+    values = _graph(kind, saver).get_state({"configurable": {"thread_id": thread_id}}).values
+    return values[REQUESTS[kind]], dict(values.get("settings") or {})
 
 
-def latest_thread(saver: Any) -> str | None:
-    """The run checkpointed last that no process is running now, or None:
-    finished runs keep no checkpoint, so this is the latest run stopped short."""
-    return next((thread for thread in threads(saver) if not running(saver, thread)), None)
+def latest_thread(saver: Any, kind: str = "ask") -> str | None:
+    """The run of this kind checkpointed last that no process is running now, or
+    None: finished runs keep no checkpoint, so this is the latest stopped short."""
+    return next((thread for thread in threads(saver) if kind_of(saver, thread) == kind
+                 and not running(saver, thread)), None)
 
 
 @dataclass(frozen=True)
@@ -1125,23 +1302,24 @@ class StoppedRun:
 
     thread: str
     saved: datetime  # when its latest checkpoint was written
-    question: str
-    calls: int  # the model calls it has spent, an agent's stopped inside its node included
+    question: str  # or, for a report, its topic
+    calls: int  # the model calls it has spent, those of an agent or section stopped inside its node included
     running: bool  # another process is running it now
     settings: dict[str, Any]
 
 
-def stopped(saver: Any) -> list[StoppedRun]:
-    """Every run the checkpoint file holds, the latest saved first: runs stopped
-    short, and runs another process is running now."""
-    graph, found = build_ask(saver), []
+def stopped(saver: Any, kind: str = "ask") -> list[StoppedRun]:
+    """Every run of this kind the checkpoint file holds, the latest saved first:
+    runs stopped short, and runs another process is running now."""
+    graph, found = _graph(kind, saver), []
     for thread in threads(saver):
+        if kind_of(saver, thread) != kind:
+            continue
         snapshot = graph.get_state({"configurable": {"thread_id": thread}}, subgraphs=True)
         values = snapshot.values
-        if "question" in values:
-            found.append(StoppedRun(thread, datetime.fromisoformat(snapshot.created_at), values["question"],
-                                    spent(_steps_in(snapshot)).calls, running(saver, thread),
-                                    dict(values.get("settings") or {})))
+        found.append(StoppedRun(thread, datetime.fromisoformat(snapshot.created_at), values[REQUESTS[kind]],
+                                spent(_steps_in(snapshot)).calls, running(saver, thread),
+                                dict(values.get("settings") or {})))
     return found
 
 

@@ -19,7 +19,6 @@ from verbatim.agents.state import Step, spent
 from verbatim.answers import (
     Answer,
     OllamaCompletion,
-    OllamaToolCaller,
     RoleCompletion,
     answer_from_matches,
 )
@@ -684,14 +683,12 @@ def build_parser() -> argparse.ArgumentParser:
                             help="Delete stopped runs, by id, with everything saved for them")
 
     report_parser = subparsers.add_parser(
-        "report", help="Write a sectioned literature review with verified citations"
+        "report", help="Write a sectioned literature review with verified citations, through v2's team"
     )
-    report_parser.add_argument("topic", help="What the review is about; a phrase, not a question")
     report_parser.add_argument(
-        "--supervisor", default="builtin", choices=["builtin", "langgraph"],
-        help="Which implementation runs each section's retries (langgraph needs "
-             "the optional extra)",
-    )
+        "topic", nargs="?", help="What the review is about; a phrase, not a question; left out with --resume")
+    # Kept so a script that passes it is told why, rather than that it is unknown.
+    report_parser.add_argument("--supervisor", help=argparse.SUPPRESS)
     report_parser.add_argument("--state", type=Path, default=config.STATE_PATH)
     report_parser.add_argument("--model", default=config.EMBEDDING_MODEL, help="Embedding model")
     report_parser.add_argument(
@@ -722,17 +719,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     report_parser.add_argument(
         "--agents", action="store_true",
-        help="Retry a section that fails verification with the next strategy, "
-             "and append a ledger of what was tried",
+        help="Write every section on a larger budget: more research, more attempts",
     )
     report_parser.add_argument(
-        "--workers", type=int, default=1,
-        help="With --agents: sections worked in parallel by this many threads",
+        "--workers", type=int, default=1, help="Sections written at once",
     )
     report_parser.add_argument(
         "--critic", action="store_true",
-        help="With --agents: flag uncited claims and uncovered subjects; only "
-             "uncovered subjects trigger a retry",
+        help="Send back a section whose passages leave a subject of its heading uncovered, "
+             "its Lead told to research it",
     )
     report_parser.add_argument(
         "--max-tokens", type=int,
@@ -743,8 +738,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     report_parser.add_argument(
         "--max-attempts", type=int,
-        help="Stop after this many retrieval attempts across all sections",
+        help="Stop after this many section attempts across the report",
     )
+    report_parser.add_argument(
+        "--resume", nargs="?", const=LATEST_RUN, metavar="RUN",
+        help="Go on with a report that was stopped short: its id, or the latest when left out",
+    )
+    report_parser.add_argument("--stopped", action="store_true",
+                               help="List the reports stopped short, which --resume goes on with")
+    report_parser.add_argument("--discard", nargs="+", metavar="RUN",
+                               help="Delete stopped reports, by id, with everything saved for them")
 
     chunk_parser = subparsers.add_parser(
         "chunk", help="Extract passages from HTML renderings, or from the PDF where there is none"
@@ -1733,86 +1736,7 @@ def run() -> None:
         _ask(args, parser)
 
     if args.command == "report":
-        from verbatim.report import build_report, render_markdown
-
-        if args.supervisor != "builtin" and not args.agents:
-            raise SystemExit(
-                "error: --supervisor only applies with --agents; the plain "
-                "report runs a single rung and climbs no ladder. Add --agents "
-                "or drop --supervisor."
-            )
-        if args.agents and args.use_compare:
-            # Refused rather than ignored: with --agents the router picks each strategy.
-            raise SystemExit(
-                "error: --use-compare has no effect with --agents; the shape "
-                "router chooses each section's strategy. Drop one of the two."
-            )
-        embedder = FastEmbedEmbedder(model_name=args.model)
-        completion = RoleCompletion(args.llm)
-        def progress(heading: str, done: int, total: int) -> None:
-            print(f"  [{done}/{total}] {heading}", flush=True)
-        ledger = None
-        with CorpusStore(args.state) as corpus, record_run(corpus, "report", model=args.model, llm=args.llm, sections=args.sections, agents=args.agents) as run:
-            if args.agents:
-                from verbatim.contracts import Budget
-                from verbatim.orchestrator import orchestrate
-
-                caller = OllamaToolCaller(config.role_model("planner", args.llm))
-                ceiling = Budget(
-                    max_tokens=args.max_tokens, max_seconds=args.max_seconds,
-                    max_attempts=args.max_attempts,
-                )
-                built, ledger = orchestrate(
-                    corpus,
-                    embedder,
-                    completion,
-                    lambda system, user: completion.complete_text(system, user),
-                    args.topic,
-                    caller=caller,
-                    max_sections=args.sections,
-                    per_section=args.passages,
-                    max_per_paper=args.max_per_paper,
-                    workers=args.workers,
-                    check_subject=not args.no_subject_check,
-                    budget=ceiling if any(
-                        (args.max_tokens, args.max_seconds, args.max_attempts)
-                    ) else None,
-                    critic=args.critic,
-                    on_section=progress,
-                    supervisor=args.supervisor,
-                )
-            else:
-                built = build_report(
-                    corpus,
-                    embedder,
-                    completion,
-                    lambda system, user: completion.complete_text(system, user),
-                    args.topic,
-                    max_sections=args.sections,
-                    per_section=args.passages,
-                    max_per_paper=args.max_per_paper,
-                    use_compare=args.use_compare,
-                    check_subject=not args.no_subject_check,
-                    on_section=progress,
-                )
-            run.record(
-                sections=len(built.sections),
-                citations=sum(len(s.answer.citations) for s in built.sections),
-                rejected=sum(len(s.answer.rejected) for s in built.sections),
-                declined=sum(1 for s in built.sections if s.answer.declined),
-                escalations=ledger.escalations if ledger else 0,
-            )
-        # The agent rung's routing calls are billed with the rest.
-        billed = (completion, caller) if args.agents else (completion,)
-        markdown = render_markdown(built, ledger=ledger)
-        if args.out is not None:
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(markdown + "\n", encoding="utf-8")
-            print(f"Wrote {args.out}")
-        else:
-            print()
-            print(markdown)
-        print(f"\n  {_usage_footer(*billed)}")
+        _report(args, parser)
 
     if args.command == "chunk":
         if args.manifest is not None:
@@ -2066,20 +1990,157 @@ def _team_run(args: argparse.Namespace) -> None:
         _go(corpus, saver, held, uuid4().hex[:12], args.question, team_settings(args), resumed=False)
 
 
-def _list_stopped(state: Path) -> None:
-    """The runs stopped short, the latest first: id, when last saved, what they
-    spent, their question, and the corpus each read when it is not `state` (or
-    that it is not known, for a run saved before runs kept it)."""
+# report's settings, as ask's: how a report was asked, kept with its checkpoints,
+# with the corpus it read ("state"). --out is where it is written, not how.
+REPORT_SETTINGS = ("sections", "passages", "max_per_paper", "use_compare", "no_subject_check", "workers", "agents",
+                   "critic", "max_tokens", "max_seconds", "max_attempts", "model", "llm")
+REPORT_ONLY = {"--resume": ("--resume goes on with a stopped report's own topic",
+                            "a resumed report keeps the settings it was asked with"),
+               "--stopped": ("--stopped lists the stopped reports", "it only lists the stopped reports"),
+               "--discard": ("--discard removes stopped reports", "it only deletes stopped reports")}
+
+
+def report_settings(args: argparse.Namespace) -> dict[str, Any]:
+    """How a report was asked, as plain values kept with its checkpoints: report's
+    settings, and the corpus it reads, on which alone it can be resumed."""
+    return {name: getattr(args, name) for name in REPORT_SETTINGS} | {"state": str(args.state.resolve())}
+
+
+def _report(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Write a review through v2's report graph, go on with one stopped short, or
+    list or delete the stopped reports. Each section's start is printed as v1
+    printed it, then the review in v1's markdown, led by its mark when it is not
+    complete (I2), ending with how it was made; then which agents worked and what
+    it cost, from its ledger (I5)."""
+    from contextlib import ExitStack
+    from uuid import uuid4
+
     from verbatim.agents import graphs
     from verbatim.agents.runtime import checkpoints
 
-    with checkpoints(config.CHECKPOINTS_PATH) as saver:
-        found = graphs.stopped(saver)
-    if not found:
-        print("no stopped runs")
+    if args.supervisor is not None:
+        raise SystemExit("error: --supervisor is gone: v2 writes a report through one graph, its sections planned "
+                         "by the Editor and written by the team. Drop --supervisor.")
+    named = [flag for flag, given in (("--resume", args.resume is not None), ("--stopped", args.stopped),
+                                      ("--discard", args.discard is not None)) if given]
+    if len(named) > 1:
+        raise SystemExit("error: name one of --resume, --stopped and --discard")
+    if named:
+        mode = named[0]
+        no_topic, no_flags = REPORT_ONLY[mode]
+        if args.topic is not None:
+            raise SystemExit(f"error: {no_topic}; drop the topic.")
+        parsed, defaults = vars(args), vars(parser.parse_args(["report"]))
+        given = {f"--{name.replace('_', '-')}": parsed[name] != defaults[name] for name in REPORT_SETTINGS}
+        _refuse_ignored(mode, no_flags, given | ({} if mode == "--resume" else {"--out": args.out is not None}))
+    elif args.topic is None:
+        raise SystemExit("error: report needs a topic, or --resume to go on with a stopped report.")
+    if args.stopped:
+        _list_stopped(args.state, "report")
         return
-    print(f"{len(found)} stopped run{'s' if len(found) != 1 else ''}, the latest first; "
-          "go on with one with `verbatim ask --resume RUN`")
+    if args.discard:
+        _discard_stopped(args.discard)
+        return
+    with (CorpusStore(args.state) as corpus, checkpoints(config.CHECKPOINTS_PATH) as saver,
+          ExitStack() as held):
+        if args.resume is not None:
+            thread = graphs.latest_thread(saver, "report") if args.resume == LATEST_RUN else args.resume
+            saved = graphs.saved_settings(saver, thread, "report") if thread else None
+            if saved is None:
+                raise SystemExit("error: no stopped report to resume" if thread is None
+                                 else f"error: no stopped report {thread}")
+            topic, settings = saved
+            if settings["state"] != str(args.state.resolve()):
+                raise SystemExit(f"error: this report read {settings['state']}: resume it with "
+                                 f"--state {settings['state']}")
+        else:
+            thread, topic, settings = uuid4().hex[:12], args.topic, report_settings(args)
+        _write_report(corpus, saver, held, thread, topic, settings, out=args.out, resumed=args.resume is not None)
+
+
+def _write_report(corpus: CorpusStore, saver: Any, held: Any, thread: str, topic: str, settings: dict[str, Any], *,
+                  out: Path | None, resumed: bool) -> None:
+    """Write a report asked with `settings` on `thread`, or go on with it, and show
+    it: held before anything is recorded, so one going on elsewhere is refused, not
+    failed; recorded in the runs table as `report`. Each section has a model client
+    of its own (graphs.ReportDeps)."""
+    from verbatim.agents import graphs
+    from verbatim.agents.runtime import RunInProgress, holding
+    from verbatim.agents.scoped import ScopedCorpus
+    from verbatim.report import render_markdown
+
+    try:
+        held.enter_context(holding(saver, thread))
+    except RunInProgress as error:
+        raise SystemExit(f"error: {error}") from None
+    if resumed:
+        print(f"going on with report {thread}: {topic}", file=sys.stderr)
+    planned: list[str] = []
+
+    def progress(name: str, data: dict[str, Any]) -> None:
+        if name == "planned":
+            planned[:] = data["sections"]
+        elif name == "working":
+            print(f"  [{data['index'] + 1}{f'/{len(planned)}' if planned else ''}] {data['heading']}", flush=True)
+        elif name == "sent_back":
+            print("  going back to section " + ", ".join(str(index + 1) for index in data["sections"]), flush=True)
+
+    deps = graphs.report_deps(settings, ScopedCorpus(corpus), FastEmbedEmbedder(model_name=settings["model"]),
+                              RoleCompletion(settings["llm"]), lambda index: RoleCompletion(settings["llm"]),
+                              progress=progress)
+    with record_run(corpus, "report", model=settings["model"], llm=settings["llm"], sections=settings["sections"],
+                    agents=settings["agents"], thread=thread, resumed=resumed) as recorded:
+        try:
+            outcome = graphs.run(topic, deps, saver=saver, thread_id=thread, settings=settings, resume=resumed)
+        except KeyboardInterrupt:
+            print(f"\nstopped: go on with `verbatim report --resume {thread}`", file=sys.stderr)
+            raise SystemExit(130) from None
+        shown = outcome.sections
+        recorded.record(status=outcome.status, sections=len(shown),
+                        citations=sum(len(section.answer.citations) for section in shown if section.answer),
+                        rejected=sum(len(section.answer.rejected) for section in shown if section.answer),
+                        declined=sum(section.answer is None or section.answer.declined for section in shown),
+                        escalations=sum(bool(section.round) for section in outcome.state.get("sections", [])),
+                        calls=spent(outcome.ledger).calls)
+        mark = marking(outcome.status)
+        lead = f"[{mark}] {outcome.reason}".rstrip() if mark else ""
+        if outcome.status == ERROR:
+            print(lead)
+        else:
+            document = render_markdown(graphs.as_report(outcome, corpus), ledger=graphs.ReportTrace(outcome))
+            document = f"{lead}\n\n{document}" if lead else document
+            if out is not None:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(document + "\n", encoding="utf-8")
+                if lead:
+                    print(lead)
+                print(f"Wrote {out}")
+            else:
+                print()
+                print(document)
+        print(f"\n  the team: {_team(outcome.ledger)}")
+        print(f"  {_spent_footer(spent(outcome.ledger))}")
+        if outcome.error is not None:
+            # As v1 failed: recorded as a failure, and the command exits with it.
+            print(f"  the report is saved: go on with `verbatim report --resume {thread}`", file=sys.stderr)
+            raise outcome.error
+
+
+def _list_stopped(state: Path, kind: str = "ask") -> None:
+    """The runs of this kind stopped short, the latest first: id, when last saved,
+    what they spent, their question or topic, and the corpus each read when it is
+    not `state` (or that it is not known, for a run saved before runs kept it)."""
+    from verbatim.agents import graphs
+    from verbatim.agents.runtime import checkpoints
+
+    noun = "report" if kind == "report" else "run"
+    with checkpoints(config.CHECKPOINTS_PATH) as saver:
+        found = graphs.stopped(saver, kind)
+    if not found:
+        print(f"no stopped {noun}s")
+        return
+    print(f"{len(found)} stopped {noun}{'s' if len(found) != 1 else ''}, the latest first; "
+          f"go on with one with `verbatim {kind} --resume RUN`")
     here = str(state.resolve())
     for item in found:
         spent_so_far = "still going" if item.running else f"{item.calls} model call{'s' if item.calls != 1 else ''}"

@@ -89,10 +89,10 @@ class Evidence(Record):
 class SectionResult(Record):
     """What one round of a section returns: its terminal state and why, the
     attempt it returned as shown, with its counts (graphs.finalize), what its
-    passages are about, and the passages that attempt was written from. Kept
-    under (plan index, round), so a section sent back keeps every attempt, and
-    which one a report shows is decided after the join (I10), never by which
-    arrived last."""
+    passages are about, and the passages that attempt was written from; with
+    report --critic, what v1's critic found in it. Kept under (plan index,
+    round), so a section sent back keeps every attempt, and which one a report
+    shows is decided after the join (I10), never by which arrived last."""
 
     index: int
     heading: str
@@ -105,6 +105,8 @@ class SectionResult(Record):
     closeness: float | None = None
     passages: tuple[str, ...] = ()
     tally: Tally | None = None
+    uncovered: tuple[str, ...] = ()  # subjects of its heading no passage mentions
+    conflicts: tuple[tuple[str, str], ...] = ()  # cited passages a model flagged as disagreeing
 
     @property
     def key(self) -> tuple[int, int]:

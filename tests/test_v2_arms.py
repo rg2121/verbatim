@@ -40,6 +40,7 @@ from verbatim.corpus import CorpusStore  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 OTHER_QUESTION = "What dropout was applied to each sub-layer?"
+CLAIM = "No model has been trained to translate English to German."
 REAL_PROCESS = v2_arms.Process
 
 
@@ -63,7 +64,8 @@ class Named(Model):
 def manifest(tmp_path: Path) -> Path:
     """Frozen sets of each kind: two questions, the first with its answering paper
     hidden, a pair of the kind the team arm reads, a case hiding a paper the
-    corpus does not hold, and a topic of the kind the report arm (M5) reads."""
+    corpus does not hold, a topic of the kind the report arm reads, and a claim
+    of the kind the gaps arm (M6) reads."""
     sets = {
         "dev": ("questions", [{"question": QUESTION, "expect_papers": [FIRST]},
                               {"question": OTHER_QUESTION, "expect_papers": [SECOND]}]),
@@ -71,6 +73,7 @@ def manifest(tmp_path: Path) -> Path:
         "pairs": ("breadth", [{"question": "how do the two compare?"}]),
         "unheld": ("abstention", [{"question": QUESTION, "hide": ["2699.99999v1"]}]),
         "talks": ("topics", [{"topic": "machine translation"}]),
+        "claims": ("claims", [{"claim": CLAIM, "topic": "Paper 2608.11111v1", "arxiv_id": FIRST}]),
     }
     entries = {}
     for name, (kind, rows) in sets.items():
@@ -290,6 +293,30 @@ def test_a_failed_run_is_recorded_against_whoever_failed_it(worker, tmp_path: Pa
         assert threads(saver) == []
 
 
+def test_the_worker_writes_a_report_exactly_as_verbatim_report_does(corpus: Path, worker, monkeypatch) -> None:
+    from test_report_graph import TRANSLATE
+    from verbatim.cli import run as cli
+
+    first = chunk_of(corpus, FIRST)
+    replies = (TRANSLATE, "Machine translation", cite(f"{GOOD} [1].", (1, first, GOOD)))
+    by_cli, by_worker = Model(*replies), Named(*replies)
+    monkeypatch.setattr("verbatim.cli.RoleCompletion", lambda llm=None, **options: by_cli)
+    monkeypatch.setattr("sys.argv", ["verbatim", "report", "machine translation", "--state", str(corpus)])
+    cli()
+    worker.script["model"] = by_worker
+    record = worker.answer({"arm": "report", "set": "talks", "order": 0,
+                            "case": arm_records.case_id({"topic": "machine translation"})})
+    assert by_worker.calls == by_cli.calls  # every model call, word for word
+    assert (record["status"], record["calls"], record["escalations"]) == ("complete", 3, 0)
+    assert record["team"] == ["editor", "describer", "writer"] and record["code"] == worker.code
+    # What the pinned scorer reads of a report, section by section, as v1's worker records it.
+    [section] = record["sections"]
+    assert (section["heading"], section["status"], section["round"]) == (TRANSLATE, "complete", 0)
+    assert section["answer"]["text"] == f"{GOOD} [1]." and section["answer"]["citations"][0]["chunk_id"] == first
+    assert section["evidence"][0].startswith("Answered from ")
+    assert record["consistency"] == {"shared": [], "verified": [1], "papers": [1], "incomplete": []}
+
+
 def test_serving_stops_at_an_infrastructure_failure(worker) -> None:
     worker.script["model"] = Named("Machine translation results", ConnectionError("connection refused"))
     request = json.dumps({"arm": "ask", "set": "dev", "case": arm_records.case_id({"question": QUESTION})})
@@ -300,9 +327,9 @@ def test_serving_stops_at_an_infrastructure_failure(worker) -> None:
 
 
 def test_the_worker_refuses_an_arm_v2_has_not_built_and_a_set_of_another_kind(worker) -> None:
-    topic = arm_records.case_id({"topic": "machine translation"})
-    with pytest.raises(ValueError, match="the v2 report arm is built at M5"):
-        worker.answer({"arm": "report", "set": "talks", "case": topic, "order": 0})
+    claim = arm_records.case_id({"claim": CLAIM})
+    with pytest.raises(ValueError, match="the v2 gaps arm is built at M6"):
+        worker.answer({"arm": "gaps", "set": "claims", "case": claim, "order": 0})
     case = arm_records.case_id({"question": "how do the two compare?"})
     with pytest.raises(ValueError, match="set 'pairs' holds breadth, not ask cases"):
         worker.answer({"arm": "ask", "set": "pairs", "case": case, "order": 0})
@@ -659,8 +686,8 @@ def test_the_pins_are_the_headers(manifest: Path) -> None:
 
 
 def test_the_driver_refuses_a_set_whose_v2_arm_is_not_built(manifest: Path, tmp_path: Path) -> None:
-    with pytest.raises(SystemExit, match="the v2 report arm is built at M5"):
-        v2_arms.main(["drive", "--set", "talks", "--manifest", str(manifest), "--out", str(tmp_path / "out")])
+    with pytest.raises(SystemExit, match="the v2 gaps arm is built at M6"):
+        v2_arms.main(["drive", "--set", "claims", "--manifest", str(manifest), "--out", str(tmp_path / "out")])
 
 
 def test_the_driver_refuses_a_case_hiding_a_paper_the_corpus_does_not_hold(corpus: Path, manifest: Path,

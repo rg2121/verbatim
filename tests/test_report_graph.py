@@ -20,13 +20,16 @@ from helpers import chunked_corpus
 from test_ask_graph import Embedder, Model, chunk_of, cite
 from test_cli_ask import DECLINED
 from verbatim.agents.contract import ABSTAINED, BUDGET_EXHAUSTED, COMPLETE, ERROR, PROTOCOL_FAILURE
+from verbatim.agents import graphs
 from verbatim.agents.graphs import (
     ASK_BUDGET,
     DEEP_BUDGET,
     ReportDeps,
+    ReportTrace,
     SectionBrief,
     as_report,
     recheck,
+    report_deps,
     run,
     section_deps,
     shown_round,
@@ -355,7 +358,8 @@ def test_a_section_sent_back_runs_on_ask_deeps_budget_or_its_share(store) -> Non
     deps = ReportDeps(scope=scope, embedder=Embedder(), model=Model(), section_model=lambda index: Model())
 
     def budget(round_: int, share: Allowance) -> tuple[int | None, int | None]:
-        given = section_deps(deps, scope, SectionBrief(index=0, heading=TRANSLATE, round=round_, allowance=share), [])
+        given = section_deps(deps, scope, SectionBrief(index=0, heading=TRANSLATE, round=round_, allowance=share,
+                                                       instructions=[]), [])
         return given.budget.max_calls, given.budget.max_attempts
 
     assert budget(0, Allowance()) == (ASK_BUDGET.max_calls, ASK_BUDGET.max_attempts)
@@ -386,6 +390,121 @@ def test_the_report_keeps_its_facts_across_sections(store) -> None:
     facts = outcome.state["consistency"]
     # Passages cited by more than one section, verified citations and papers per section, sections not complete.
     assert (facts.shared, facts.verified, facts.papers, facts.incomplete) == (((first, (0, 1)),), (1, 2), (1, 2), ())
+
+
+# -- how a report is asked: v1's flags (M5c) ---------------------------------------------
+
+SETTINGS = {"sections": 4, "passages": 6, "max_per_paper": 2, "use_compare": False, "no_subject_check": False,
+            "workers": 1, "agents": False, "critic": False, "max_tokens": None, "max_seconds": None,
+            "max_attempts": None}  # `verbatim report`'s defaults
+
+
+def asked(store, editor: Model, models: list[Model], **changes: Any):
+    deps = report_deps({**SETTINGS, **changes}, ScopedCorpus(store), Embedder(), editor, lambda index: models[index])
+    return run(TOPIC, deps)
+
+
+def test_a_report_searches_and_spends_as_its_flags_say(store) -> None:
+    deps = report_deps({**SETTINGS, "passages": 5, "max_per_paper": 1, "use_compare": True, "sections": 3,
+                        "workers": 2, "max_tokens": 900, "max_seconds": 60.0, "max_attempts": 7,
+                        "no_subject_check": True}, ScopedCorpus(store), Embedder(), Model(), lambda index: Model())
+    ranking = {**default_search_options(), "use_compare": True}
+    # A section searches as v1's report searches one: --passages, --max-per-paper, --use-compare.
+    assert deps.search == {"limit": 5, "max_per_paper": 1, **ranking}
+    assert deps.retrieval == {**ranking, "include_references": False}
+    assert (deps.sections, deps.workers, deps.subject_check, deps.deep, deps.critic) == (3, 2, False, False, False)
+    assert (deps.budget.max_tokens, deps.budget.max_seconds, deps.budget.max_attempts) == (900, 60.0, 7)
+    defaults = report_deps(SETTINGS, ScopedCorpus(store), Embedder(), Model(), lambda index: Model())
+    assert defaults.search == {"limit": 6, "max_per_paper": 2, **default_search_options(), "use_compare": False}
+    assert defaults.budget == Budget()
+
+
+def test_with_agents_every_round_runs_on_ask_deeps_budget(store) -> None:
+    scope = ScopedCorpus(store)
+    deps = report_deps({**SETTINGS, "agents": True}, scope, Embedder(), Model(), lambda index: Model())
+    given = section_deps(deps, scope, SectionBrief(index=0, heading=TRANSLATE, round=0, allowance=Allowance(),
+                                                   instructions=[]), [])
+    assert (given.budget.max_calls, given.budget.max_attempts) == (DEEP_BUDGET.max_calls, DEEP_BUDGET.max_attempts)
+
+
+def test_max_attempts_caps_the_rounds_of_sections_a_report_writes(store) -> None:
+    # As v1's --max-attempts capped the attempts across every section: a section never
+    # written is shown as not written, out of budget.
+    sections = clean(store)
+    outcome = asked(store, Model(PLAN), sections, max_attempts=1)
+    assert [(item.index, item.status, item.answer is None) for item in outcome.sections] == [
+        (0, COMPLETE, False), (1, BUDGET_EXHAUSTED, True)]
+    assert outcome.sections[1].reason == "the report's limit of 1 section attempt was reached"
+    assert sections[1].calls == [] and outcome.status == BUDGET_EXHAUSTED
+    # No round is left to send an incomplete section back in.
+    (subject, written), _ = drafts(store)
+    outcome = asked(store, Model(PLAN), [Model(subject, written), unreadable(store)], max_attempts=2)
+    assert [(item.index, item.round) for item in outcome.state["sections"]] == [(0, 0), (1, 0)]
+
+
+def test_with_the_critic_a_section_whose_passages_miss_a_subject_goes_back_to_research_it(store) -> None:
+    (subject, written), (other, dropout) = drafts(store)
+    # The Editor's model plans, then names each section's subjects for v1's critic, in plan order.
+    editor = Model(PLAN, "quantum gravity", "dropout")
+    first = Model(subject, written, subject, "NEXT: writer", written)
+    outcome = asked(store, editor, [first, Model(other, dropout)], critic=True)
+    assert [(item.index, item.round) for item in outcome.state["sections"]] == [(0, 0), (0, 1), (1, 0)]
+    assert outcome.state["sections"][0].uncovered == ("quantum gravity",)
+    # Sent back, its Lead is asked first, and told what the passages did not cover.
+    assert [kind for kind, _, _ in first.calls] == ["judge", "complete", "judge", "text", "complete"]
+    assert "ASKED OF YOU: The opening passages mention none of: quantum gravity." in first.calls[3][2]
+    assert [step.name for step in outcome.ledger].count("critic") == 2 and outcome.status == COMPLETE
+
+
+# -- what the front ends read: progress, stopped reports, and how a report was made -----
+
+
+def test_a_report_tells_whoever_asks_how_it_is_going_one_section_at_a_time(store) -> None:
+    seen: list[tuple[str, Any]] = []
+    sections = clean(store)
+    deps = ReportDeps(scope=ScopedCorpus(store), embedder=Embedder(), model=Model(PLAN),
+                      section_model=lambda index: sections[index], search=REPORT_SEARCH,
+                      progress=lambda name, data: seen.append((name, data.get("index"))))
+    run(TOPIC, deps)
+    assert seen == [("planned", None), ("working", 0), ("section", 0), ("working", 1), ("section", 1),
+                    ("report", None)]
+
+
+def test_a_stopped_report_is_found_and_resumed_as_a_report_not_an_ask(store, tmp_path: Path) -> None:
+    subject, written = drafts(store)[0]
+    with checkpoints(tmp_path / "checkpoints.db") as saver:
+        with pytest.raises(KeyboardInterrupt):
+            report(store, Model(TRANSLATE), [Model(subject, KeyboardInterrupt())], saver=saver, thread_id="r")
+        [stopped] = graphs.stopped(saver, "report")
+        assert (stopped.thread, stopped.question, stopped.calls) == ("r", TOPIC, 2)
+        assert graphs.stopped(saver) == [] and graphs.latest_thread(saver) is None
+        assert graphs.latest_thread(saver, "report") == "r"
+        assert graphs.saved_settings(saver, "r", "report") == (TOPIC, {})
+        assert graphs.saved_settings(saver, "r") is None
+        outcome = report(store, Model(), [Model(written)], saver=saver, thread_id="r", resume=True)
+    assert outcome.status == COMPLETE and outcome.sections[0].answer.text == f"{GOOD} [1]."
+
+
+def test_the_trace_says_how_each_section_was_written_as_v1s_ledger_does(store) -> None:
+    (subject, written), _ = drafts(store)
+    outcome = report(store, Model(PLAN), [Model(subject, written), unreadable(store)])
+    trace = ReportTrace(outcome).render_markdown()
+    assert trace.startswith("## How this review was made\n\n")
+    assert (f"- **{TRANSLATE}** - complete: 1 verified citation from 1 paper\n"
+            "  - round 1 (shown): complete, 2 model calls\n") in trace
+    assert (f"- **{REGULARISE}** - complete: 1 verified citation from 1 paper\n"
+            "  - round 1: incomplete (protocol), 4 model calls: the Lead's replies could not be used, twice\n"
+            "  - round 2 (shown): complete, 2 model calls") in trace
+    first = chunk_of(store, FIRST)
+    both = cite(f"{GOOD} [1].", (1, first, GOOD))
+    shared = ReportTrace(report(store, Model(PLAN), [Model(subject, both), Model(subject, both)])).render_markdown()
+    assert shared.endswith(f"\n- Passages cited by more than one section: arXiv:{FIRST} (sections 1 and 2)")
+    # Shown by its counts, not because it came last: two equal declines show the earlier.
+    other = drafts(store)[1][0]
+    twice = Model(other, DECLINED, "Hello.", "Hello.", other, DECLINED, "Hello.", "Hello.")
+    trace = ReportTrace(report(store, Model(PLAN), [Model(subject, written), twice])).render_markdown()
+    assert ("  - round 1 (shown): incomplete (protocol), 4 model calls: the Lead's replies could not be used, twice\n"
+            "  - round 2: incomplete (protocol), 4 model calls: the Lead's replies could not be used, twice") in trace
 
 
 # -- as v1 shows it ----------------------------------------------------------------------
