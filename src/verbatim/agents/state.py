@@ -114,6 +114,29 @@ class SectionResult(Record):
 
 
 @dataclass(frozen=True)
+class GapFinding(Record):
+    """What a Falsifier found for one gap, kept under its place in the run: the
+    verdict, legal on its evidence (I6, contract.legal_verdicts), why, what it
+    searched and reached, the citation a refutation rests on, and how its
+    falsification ended (a terminal state)."""
+
+    index: int
+    claim: str
+    verdict: str
+    status: str
+    reason: str = ""
+    queries: tuple[str, ...] = ()
+    papers: tuple[str, ...] = ()
+    passages: int = 0
+    # Left out of the hash, which v1's lists cannot take; still compared.
+    citation: Citation | None = field(default=None, hash=False)
+
+    @property
+    def key(self) -> int:
+        return self.index
+
+
+@dataclass(frozen=True)
 class Consistency(Record):
     """Facts across a report's sections, as shown, by plan index
     (toolbox.report_consistency): each passage cited by more than one section,
@@ -317,7 +340,7 @@ class Verification(Record):
 
 # Every record a checkpoint may hold; the serializer rebuilds these and no others.
 # v1's Answer and what it holds come with a checked draft.
-RECORDS: tuple[type, ...] = (Step, Found, Evidence, SectionResult, Consistency, Allowance, Tally, Attempt,
+RECORDS: tuple[type, ...] = (Step, Found, Evidence, SectionResult, GapFinding, Consistency, Allowance, Tally, Attempt,
                              Next, Inspect, Final, Abstain, WriterBrief, Draft, CitationRecord,
                              CitationDecision, Verification, Note, ToolCall, Done, Turn, Cost,
                              Answer, Citation,

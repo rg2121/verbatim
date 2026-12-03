@@ -344,7 +344,7 @@ def test_stopped_runs_are_listed_newest_first_and_discarded(corpus: Path, monkey
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "2 stopped runs, the latest first; go on with one with `verbatim ask --resume RUN`"
     assert [line.split()[0] for line in lines[1:]] == [newer, older]
-    assert lines[1].endswith(f"  1 model call  {QUESTION}")
+    assert lines[1].endswith(f"  2 model calls  {QUESTION}")  # the subject check, and the call Ctrl-C stopped
     ask(monkeypatch, corpus, Model(), "--discard", older, newer)
     assert capsys.readouterr().out.splitlines() == [f"discarded {older}", f"discarded {newer}"]
     ask(monkeypatch, corpus, Model(), "--stopped")
@@ -455,8 +455,8 @@ def test_one_stopped_run_is_listed_in_the_singular_and_in_local_time(corpus: Pat
                                                                       kathmandu) -> None:
     from zoneinfo import ZoneInfo
 
-    with pytest.raises(SystemExit):  # stopped at the writer's call: one model call made
-        ask(monkeypatch, corpus, Model("Machine translation results", KeyboardInterrupt()), QUESTION)
+    with pytest.raises(SystemExit):  # stopped at its first call, the subject check's: one model call made
+        ask(monkeypatch, corpus, Model(KeyboardInterrupt()), QUESTION)
     thread = capsys.readouterr().err.split("--resume ")[1].split("`")[0]
     ask(monkeypatch, corpus, Model(), "--stopped")
     lines = capsys.readouterr().out.splitlines()

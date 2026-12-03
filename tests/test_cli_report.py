@@ -172,7 +172,7 @@ def test_stopped_reports_are_listed_resumed_and_discarded_apart_from_asks(corpus
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "2 stopped reports, the latest first; go on with one with `verbatim report --resume RUN`"
     assert [line.split()[0] for line in lines[1:]] == [newer, older]
-    assert lines[1].endswith(f"  2 model calls  {TOPIC}")
+    assert lines[1].endswith(f"  3 model calls  {TOPIC}")  # the plan, the subject check, the call Ctrl-C stopped
     monkeypatch.setattr("sys.argv", ["verbatim", "ask", "--stopped", "--state", str(corpus)])
     cli()
     assert capsys.readouterr().out == "no stopped runs\n"

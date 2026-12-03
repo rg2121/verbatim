@@ -359,7 +359,7 @@ def build_parser() -> argparse.ArgumentParser:
                              help="Searches the falsifier may run per gap")
     gaps_parser.add_argument(
         "--hide", nargs="*", default=[], metavar="ARXIV_ID",
-        help="Hide these papers, in every version, from the falsifier, to "
+        help="Hide these papers, in every version, from every agent, to "
              "plant a gap whose answer is known. Nothing is deleted",
     )
 
@@ -1142,31 +1142,7 @@ def run() -> None:
         return
 
     if args.command == "gaps":
-        from verbatim.gaps import REFUTED, STANDS, find_gaps, render
-
-        embedder = FastEmbedEmbedder(model_name=args.model)
-        completion = OllamaCompletion(args.llm or config.OLLAMA_MODEL)
-        with CorpusStore(args.state) as corpus, record_run(
-            corpus, "gaps", topic=args.topic, limit=args.limit, llm=args.llm
-        ) as run:
-            findings, rejected = find_gaps(
-                corpus, embedder, completion,
-                lambda system, user: completion.complete_text(system, user),
-                args.topic, limit=args.limit, hidden=args.hide,
-                queries=args.queries,
-            )
-            run.record(
-                proposed=len(findings),
-                refuted=sum(1 for f in findings if f.verdict == REFUTED),
-                stood=sum(1 for f in findings if f.verdict == STANDS),
-                unfalsifiable=len(rejected),
-            )
-        print(f"{args.topic}\n")
-        print(render(findings, rejected))
-        if args.hide:
-            print(f"\n  {len(args.hide)} paper(s) were hidden from the falsifier."
-                  "\n  A gap that stands here is only absent from what it could reach.")
-        print(f"\n  {_usage_footer(completion)}")
+        _gaps(args)
         return
 
     if args.command == "distill":
@@ -1951,7 +1927,7 @@ def _go(corpus: CorpusStore, saver: Any, held: Any, thread: str, question: str, 
         evidence = describe_evidence(corpus, question, matches, subject=outcome.state.get("subject"),
                                      closeness=outcome.state.get("closeness"))
         answer = outcome.answer
-        recorded.record(status=outcome.status, attempts=len(drafts), calls=spent(outcome.ledger).calls,
+        recorded.record(status=outcome.status, attempts=len(drafts), calls=outcome.cost.calls,
                         passages=len(matches), papers=len({m.chunk.arxiv_id for m in matches}),
                         citations=len(answer.citations) if answer else 0,
                         rejected=len(answer.rejected) if answer else 0,
@@ -1988,6 +1964,53 @@ def _team_run(args: argparse.Namespace) -> None:
     with (CorpusStore(args.state) as corpus, checkpoints(config.CHECKPOINTS_PATH) as saver,
           ExitStack() as held):
         _go(corpus, saver, held, uuid4().hex[:12], args.question, team_settings(args), resumed=False)
+
+
+GAPS_SETTINGS = ("limit", "queries", "hide", "model", "llm")
+
+
+def gaps_settings(args: argparse.Namespace) -> dict[str, Any]:
+    """How a gaps run was asked, as plain values: gaps' settings, and the corpus it reads."""
+    return {name: getattr(args, name) for name in GAPS_SETTINGS} | {"state": str(args.state.resolve())}
+
+
+def _gaps(args: argparse.Namespace) -> None:
+    """Propose a topic's gaps and try to refute each, through v2's gaps graph: v1's
+    Prospector and Falsifiers, the verdicts by code (I6), and a hidden paper out of
+    every agent's reach (I11). Shown as v1 shows them, led by the run's mark when it
+    is not complete (I2), then which agents worked and what it cost (I5)."""
+    from verbatim.agents import graphs
+    from verbatim.agents.scoped import ScopedCorpus
+    from verbatim.gaps import REFUTED, STANDS, Effort, Finding, Gap, render
+
+    with CorpusStore(args.state) as corpus:
+        try:
+            scope = ScopedCorpus(corpus, args.hide)
+        except ValueError as error:  # v1 hid a paper the corpus does not hold, which hid nothing
+            raise SystemExit(f"error: {error}") from None
+        deps = graphs.gaps_deps(gaps_settings(args), scope, FastEmbedEmbedder(model_name=args.model),
+                                RoleCompletion(args.llm))
+        with record_run(corpus, "gaps", topic=args.topic, limit=args.limit, llm=args.llm) as recorded:
+            outcome = graphs.run(args.topic, deps)
+            found, rejected = outcome.state.get("findings", []), outcome.state.get("rejected", [])
+            recorded.record(status=outcome.status, proposed=len(found),
+                            refuted=sum(item.verdict == REFUTED for item in found),
+                            stood=sum(item.verdict == STANDS for item in found), unfalsifiable=len(rejected),
+                            calls=outcome.cost.calls)
+            if mark := marking(outcome.status):
+                print(f"[{mark}] {outcome.reason}".rstrip())
+            if outcome.status != ERROR:
+                print(f"{args.topic}\n")
+                print(render([Finding(gap=Gap(topic=args.topic, claim=item.claim), verdict=item.verdict,
+                                      effort=Effort(item.queries, item.papers, item.passages),
+                                      citation=item.citation, reason=item.reason) for item in found], rejected))
+                if args.hide:
+                    print(f"\n  {len(args.hide)} paper(s) were hidden from every agent."
+                          "\n  A gap that stands here is only absent from what they could reach.")
+            print(f"\n  the team: {_team_line(outcome)}")
+            print(f"  {_spent_footer(outcome.cost)}")
+            if outcome.error is not None:
+                raise outcome.error
 
 
 # report's settings, as ask's: how a report was asked, kept with its checkpoints,
@@ -2101,7 +2124,7 @@ def _write_report(corpus: CorpusStore, saver: Any, held: Any, thread: str, topic
                         rejected=sum(len(section.answer.rejected) for section in shown if section.answer),
                         declined=sum(section.answer is None or section.answer.declined for section in shown),
                         escalations=sum(bool(section.round) for section in outcome.state.get("sections", [])),
-                        calls=spent(outcome.ledger).calls)
+                        calls=outcome.cost.calls)
         mark = marking(outcome.status)
         lead = f"[{mark}] {outcome.reason}".rstrip() if mark else ""
         if outcome.status == ERROR:
@@ -2118,8 +2141,8 @@ def _write_report(corpus: CorpusStore, saver: Any, held: Any, thread: str, topic
             else:
                 print()
                 print(document)
-        print(f"\n  the team: {_team(outcome.ledger)}")
-        print(f"  {_spent_footer(spent(outcome.ledger))}")
+        print(f"\n  the team: {_team_line(outcome)}")
+        print(f"  {_spent_footer(outcome.cost)}")
         if outcome.error is not None:
             # As v1 failed: recorded as a failure, and the command exits with it.
             print(f"  the report is saved: go on with `verbatim report --resume {thread}`", file=sys.stderr)
@@ -2192,8 +2215,8 @@ def _print_outcome(outcome: Any, evidence: Any, *, team: bool = False) -> None:
     if team and answer is not None:
         only, cited = from_skeptic(outcome.state.get("board", []), answer)
         print(f"\n  {only} of {cited} citation{'s' * (cited != 1)} rest on a passage only the skeptic found")
-    print(f"\n  the team: {_team(outcome.ledger)}")
-    print(f"  {_spent_footer(spent(outcome.ledger))}")
+    print(f"\n  the team: {_team_line(outcome)}")
+    print(f"  {_spent_footer(outcome.cost)}")
 
 
 def from_skeptic(board: Sequence[Any], answer: Any) -> tuple[int, int]:
@@ -2209,6 +2232,14 @@ def _team(ledger: Sequence[Step]) -> str:
     names = [step.name for step in ledger if step.kind == "model"]
     runs = [(name, len(list(group))) for name, group in itertools.groupby(names)]
     return ", ".join(name if count == 1 else f"{name} ({count} calls)" for name, count in runs) or "no model call"
+
+
+def _team_line(outcome: Any) -> str:
+    """Which agents made the run's calls, and how many more its stopped sessions
+    made in nodes that never finished (graphs.Outcome.lost)."""
+    lost = len(outcome.lost)
+    return _team(outcome.ledger) + (f"; {lost} more call{'s' if lost != 1 else ''} made in a session that stopped"
+                                     if lost else "")
 
 
 def _spent_footer(cost: Cost) -> str:

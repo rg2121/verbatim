@@ -244,6 +244,8 @@ def test_a_report_that_fails_in_a_section_goes_on_without_redoing_what_was_done(
     # Neither the plan nor the finished section is done again; the other goes on at its writer.
     assert again[0].calls == [] and [kind for kind, _, _ in again[1].calls] == ["complete"]
     assert [step.name for step in outcome.ledger] == ["editor", "describer", "writer", "describer", "writer"]
+    # The failed call, which reached no state, is counted once with the rest (I5): 6 calls were made.
+    assert [step.name for step in outcome.lost] == ["writer"] and spent([*outcome.ledger, *outcome.lost]).calls == 6
 
 
 def test_a_finished_report_leaves_no_checkpoint_behind(store, tmp_path: Path) -> None:
@@ -476,7 +478,8 @@ def test_a_stopped_report_is_found_and_resumed_as_a_report_not_an_ask(store, tmp
         with pytest.raises(KeyboardInterrupt):
             report(store, Model(TRANSLATE), [Model(subject, KeyboardInterrupt())], saver=saver, thread_id="r")
         [stopped] = graphs.stopped(saver, "report")
-        assert (stopped.thread, stopped.question, stopped.calls) == ("r", TOPIC, 2)
+        # The plan, the subject check, and the writer's call Ctrl-C stopped (I5).
+        assert (stopped.thread, stopped.question, stopped.calls) == ("r", TOPIC, 3)
         assert graphs.stopped(saver) == [] and graphs.latest_thread(saver) is None
         assert graphs.latest_thread(saver, "report") == "r"
         assert graphs.saved_settings(saver, "r", "report") == (TOPIC, {})

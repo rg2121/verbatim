@@ -161,14 +161,13 @@ from dotenv import dotenv_values
 
 from verbatim import config
 from verbatim.agents import graphs
-from verbatim.agents.contract import FAILED
+from verbatim.agents.contract import FAILED, TERMINAL_STATES
 from verbatim.agents.protocol import ProtocolError, parse_lead
 from verbatim.agents.runtime import checkpoints
 from verbatim.agents.scoped import ScopedCorpus
 from verbatim.agents.state import CitationRecord, Draft, Final, Inspect, Next, spent
 from verbatim.answers import RoleCompletion
-from verbatim.cli import ask_settings, build_parser, from_skeptic, report_settings, team_settings
-from verbatim.contracts import Cost
+from verbatim.cli import ask_settings, build_parser, from_skeptic, gaps_settings, report_settings, team_settings
 from verbatim.corpus import CorpusStore
 from verbatim.embedding import FastEmbedEmbedder
 from verbatim.evidence import describe_evidence
@@ -213,7 +212,6 @@ RESULTS = ROOT / "evals" / "results" / "v2-arms"
 # what they run on.
 CODE = ("src/verbatim", "evals/v2_arms.py", "evals/arm_records.py", "pyproject.toml", "uv.lock")
 SHARED = "evals/arm_records.py"  # the record format both workers write, pinned with v1
-COMING = {"gaps": "M6"}  # the arms v2 has yet to build, and when
 DIGEST_RERUNS = 1  # a case whose two runs differ in digest is rerun for both, this many times
 STOPPED, DIGEST_CHANGED, INTERRUPTED = 3, 4, 130  # how the driver ends when it ends early
 # Variables that could make a worker run another checkout's code; neither gets them.
@@ -354,8 +352,8 @@ def attempts(drafts: Iterable[Draft]) -> list[dict[str, Any]]:
 
 
 class Worker:
-    """One v2 process: `verbatim ask`, `verbatim team` or `verbatim report` on each
-    case, as its set's arm says, with the clients the CLI builds kept across
+    """One v2 process: `verbatim ask`, `team`, `report` or `gaps` on each case, as
+    its set's arm says, with the clients the CLI builds kept across
     requests and its runs saved as the CLI saves them, in a
     checkpoint file of the evaluation's own. Each attempt at a case is a thread of
     its own, deleted once recorded, since an evaluated run is never resumed. Every
@@ -370,6 +368,9 @@ class Worker:
         # `verbatim team QUESTION --state STATE [--llm LLM]`'s: its defaults for --tasks, --needs, --max-steps.
         self.team_settings = team_settings(build_parser().parse_args(
             ["team", "-", "--state", str(state), *(["--llm", llm] if llm else [])]))
+        # `verbatim gaps TOPIC --state STATE [--llm LLM]`'s: its defaults for --limit and --queries.
+        self.gaps_settings = gaps_settings(build_parser().parse_args(
+            ["gaps", "-", "--state", str(state), *(["--llm", llm] if llm else [])]))
         # `verbatim report TOPIC --state STATE [--llm LLM]`'s, with report's defaults.
         self.report_settings = report_settings(build_parser().parse_args(
             ["report", "-", "--state", str(state), *(["--llm", llm] if llm else [])]))
@@ -434,6 +435,31 @@ class Worker:
                 "incomplete": list(facts.incomplete)},
         }
 
+    def gaps(self, case: dict[str, Any], outcomes: list[graphs.Outcome]) -> dict[str, Any]:
+        """`verbatim gaps`'s Falsifier on one frozen claim, with its paper visible and
+        then hidden, as v1's worker runs v1's: the claim falsified as it is, with no
+        gap proposed, each condition a run of its own, appended to `outcomes`. Each
+        condition is recorded as v1's worker records it, with how its run ended; a run
+        that failed ends the case."""
+        payload: dict[str, Any] = {"planted": case["arxiv_id"]}
+        for condition, hidden in (("visible", ()), ("hidden", (case["arxiv_id"],))):
+            deps = graphs.gaps_deps(self.gaps_settings, ScopedCorpus(self.corpus, hidden), self.embedder,
+                                    self.completion)
+            outcome = graphs.run(case["topic"], replace(deps, claims=(case["claim"],)))
+            outcomes.append(outcome)
+            if outcome.error is not None:
+                break
+            [found] = outcome.state["findings"]
+            payload[condition] = {
+                "verdict": found.verdict, "reason": found.reason, "status": found.status,
+                "queries": list(found.queries), "papers": list(found.papers), "passages": found.passages,
+                "citation": None if found.citation is None else {
+                    "chunk_id": found.citation.chunk_id, "arxiv_id": found.citation.arxiv_id,
+                    "quote": found.citation.quoted_text},
+            }
+        payload["team"] = [step.name for outcome in outcomes for step in outcome.ledger if step.kind == "model"]
+        return payload
+
     def fields(self, case: dict[str, Any], outcome: graphs.Outcome, scope: ScopedCorpus,
                decisions: Sequence[Decided], thread: str) -> dict[str, Any]:
         """What the scorer reads, as v1's worker records it, and what v2 reports of its own choices."""
@@ -471,28 +497,31 @@ class Worker:
         entry = self.manifest[set_name]
         if entry.arm != request["arm"]:
             raise ValueError(f"set {set_name!r} holds {entry.kind}, not {request['arm']} cases")
-        if entry.arm in COMING:
-            raise ValueError(f"the v2 {entry.arm} arm is built at {COMING[entry.arm]}")
         row = self.rows(set_name)[case]
         thread = f"{set_name}-{case}-{uuid4().hex[:8]}"
         started = time.monotonic()
-        outcome: graphs.Outcome | None = None
+        outcomes: list[graphs.Outcome] = []
         payload: dict[str, Any] = {}
         decisions: list[Decided] = []
         try:
             if entry.arm == "report":
-                outcome = self.report(row, thread)
-                payload = self.report_fields(outcome, thread)
+                outcomes = [self.report(row, thread)]
+                payload = self.report_fields(outcomes[0], thread)
+            elif entry.arm == "gaps":
+                payload = self.gaps(row, outcomes)
             else:
                 outcome, scope = self.ask(row, thread, decisions, entry.arm)
+                outcomes = [outcome]
                 payload = self.fields(row, outcome, scope, decisions, thread)
-            status, error = outcome.status, outcome.error
+            # Each run's own state; of a gaps case's two runs, the worse.
+            status = max((outcome.status for outcome in outcomes), key=TERMINAL_STATES.index)
+            error = next((outcome.error for outcome in outcomes if outcome.error is not None), None)
         except Exception as raised:  # noqa: BLE001 - every failure is recorded and classified
             status, error = ERROR, raised
         finally:
             self.saver.delete_thread(thread)
         seconds = time.monotonic() - started
-        cost = spent(outcome.ledger) if outcome is not None else Cost()
+        cost = spent([step for outcome in outcomes for step in (*outcome.ledger, *outcome.lost)])
         model = getattr(self._clients.get("roles"), "model", None)
         return record(
             set_name=set_name, case=case, arm=ARM_NAME, order=order, status=status,
@@ -908,9 +937,6 @@ def drive(args: argparse.Namespace) -> int:
     if args.set not in manifest:
         raise SystemExit(f"error: no set {args.set!r} in {manifest_path}")
     entry = manifest[args.set]
-    if entry.arm in COMING:
-        raise SystemExit(f"error: the v2 {entry.arm} arm is built at {COMING[entry.arm]}; "
-                         "until then only ask's sets run")
     rows = read_set(entry)[:args.limit]
     cases = [case_id(row) for row in rows]
     state = args.state.resolve()

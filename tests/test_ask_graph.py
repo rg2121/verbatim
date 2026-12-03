@@ -1140,8 +1140,9 @@ def test_every_checkpoint_says_which_session_wrote_it_nested_ones_too(store, tmp
         with pytest.raises(KeyboardInterrupt):  # stopped inside the researcher's own graph
             run(QUESTION, deps, saver=saver, thread_id="t1")
         first = sessions(saver)
-        # The researcher's call is saved in its own graph; the listing counts it too.
-        assert [item.calls for item in stopped(saver)] == [3]
+        # The researcher's call is saved in its own graph, and the call Ctrl-C stopped is kept
+        # with the run (I5): the listing counts both.
+        assert [item.calls for item in stopped(saver)] == [4]
         resumed = Model("DONE: dropout of 0.1", KeyboardInterrupt())
         with pytest.raises(KeyboardInterrupt):
             run(None, replace(deps, model=resumed), saver=saver, thread_id="t1", resume=True)
@@ -1200,8 +1201,8 @@ def test_stopped_runs_are_listed_newest_first_and_can_be_discarded(store, tmp_pa
         with held_elsewhere(saver, "t2"):
             listed = stopped(saver)
             assert [(item.thread, item.question, item.calls, item.running, item.settings) for item in listed] == [
-                ("t2", QUESTION, 2, True, {"passages": 8, "deep": False}),
-                ("t1", QUESTION, 2, False, {"passages": 8, "deep": False})]
+                ("t2", QUESTION, 3, True, {"passages": 8, "deep": False}),  # the call Ctrl-C stopped too
+                ("t1", QUESTION, 3, False, {"passages": 8, "deep": False})]
             assert listed[0].saved >= listed[1].saved
             with pytest.raises(RunInProgress, match="t2"):
                 discard(saver, "t2")

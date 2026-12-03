@@ -317,6 +317,25 @@ def test_the_worker_writes_a_report_exactly_as_verbatim_report_does(corpus: Path
     assert record["consistency"] == {"shared": [], "verified": [1], "papers": [1], "incomplete": []}
 
 
+def test_the_worker_falsifies_a_frozen_claim_with_its_paper_visible_then_hidden(corpus: Path, worker) -> None:
+    first = chunk_of(corpus, FIRST)
+    queries, refutes = "QUERY: translation\nQUERY: German\n", cite(f"{GOOD} [1].", (1, first, GOOD))
+    worker.script["model"] = Named(queries, refutes, queries)
+    record = worker.answer({"arm": "gaps", "set": "claims", "order": 0, "case": arm_records.case_id({"claim": CLAIM})})
+    assert (record["status"], record["planted"], record["calls"]) == ("complete", FIRST, 3)
+    # No gap proposed; hidden, the searches reach nothing, so no draft is written, as in v1.
+    assert record["team"] == ["falsifier", "writer", "falsifier"]
+    visible, hidden = record["visible"], record["hidden"]
+    assert visible["verdict"] == "refuted" and visible["citation"] == {"chunk_id": first, "arxiv_id": FIRST,
+                                                                       "quote": GOOD}
+    # The planted paper hidden, the same quote cites a passage the run never reached.
+    assert hidden["verdict"] != "refuted" and FIRST not in hidden["papers"] and hidden["citation"] is None
+    # What the pinned scorer counts: a refutation only with a quote the store holds.
+    with CorpusStore(corpus) as store:
+        passages = score_arms.Passages(store)
+        assert score_arms.refuted(record, "visible", passages) and not score_arms.refuted(record, "hidden", passages)
+
+
 def test_serving_stops_at_an_infrastructure_failure(worker) -> None:
     worker.script["model"] = Named("Machine translation results", ConnectionError("connection refused"))
     request = json.dumps({"arm": "ask", "set": "dev", "case": arm_records.case_id({"question": QUESTION})})
@@ -326,10 +345,7 @@ def test_serving_stops_at_an_infrastructure_failure(worker) -> None:
     assert json.loads(line)["error_kind"] == arm_records.INFRASTRUCTURE
 
 
-def test_the_worker_refuses_an_arm_v2_has_not_built_and_a_set_of_another_kind(worker) -> None:
-    claim = arm_records.case_id({"claim": CLAIM})
-    with pytest.raises(ValueError, match="the v2 gaps arm is built at M6"):
-        worker.answer({"arm": "gaps", "set": "claims", "case": claim, "order": 0})
+def test_the_worker_refuses_a_set_of_another_kind(worker) -> None:
     case = arm_records.case_id({"question": "how do the two compare?"})
     with pytest.raises(ValueError, match="set 'pairs' holds breadth, not ask cases"):
         worker.answer({"arm": "ask", "set": "pairs", "case": case, "order": 0})
@@ -683,11 +699,6 @@ def test_the_pins_are_the_headers(manifest: Path) -> None:
     assert v2_arms.PINNED in header and v2_arms.MANIFEST_SHA256 in header
     assert f"Every gate runs on {v2_arms.EVAL_MODEL}." in header
     assert hashlib.sha256(v2_arms.MANIFEST.read_bytes()).hexdigest() == v2_arms.MANIFEST_SHA256
-
-
-def test_the_driver_refuses_a_set_whose_v2_arm_is_not_built(manifest: Path, tmp_path: Path) -> None:
-    with pytest.raises(SystemExit, match="the v2 gaps arm is built at M6"):
-        v2_arms.main(["drive", "--set", "claims", "--manifest", str(manifest), "--out", str(tmp_path / "out")])
 
 
 def test_the_driver_refuses_a_case_hiding_a_paper_the_corpus_does_not_hold(corpus: Path, manifest: Path,

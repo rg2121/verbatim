@@ -82,11 +82,14 @@ from verbatim.agents.contract import (
     MAX_QUEUE,
     RESEARCH_CALLS,
     RESEARCH_MIN,
+    REFUTED,
     RESEARCH_STEPS,
     TERMINAL_STATES,
+    UNPROVEN,
     code_returns,
     first_by_rank,
     kept_after_repair,
+    legal_verdicts,
     lead_action_refused,
     marking,
     report_status,
@@ -104,7 +107,10 @@ from verbatim.agents.runtime import (
     Metered,
     OutOfBudget,
     Serialized,
+    forget_lost,
     holding,
+    keep_lost,
+    lost_steps,
     position,
     refuse_used_thread,
     require_checkpointable,
@@ -120,6 +126,7 @@ from verbatim.agents.state import (
     Attempt,
     CitationRecord,
     Consistency,
+    GapFinding,
     Draft,
     Evidence,
     Final,
@@ -136,11 +143,19 @@ from verbatim.agents.state import (
     merge_evidence,
     spent,
 )
-from verbatim.answers import Answer, answer_from_payload, subject_check, verify_quote
-from verbatim.contracts import Budget, Gathered
+from verbatim.answers import (
+    Answer,
+    FormatError,
+    answer_from_matches,
+    answer_from_payload,
+    subject_check,
+    verify_quote,
+)
+from verbatim.contracts import Budget, Cost, Gathered
 from verbatim.corpus import ChunkMatch, CorpusStore
 from verbatim.critique import critique
 from verbatim.evidence import describe_evidence
+from verbatim.gaps import Gap, effort_of, falsifier_queries, judged, prospect
 from verbatim.reflection import passage_texts
 from verbatim.report import Report, ReportSection, plan_sections
 from verbatim.retrieval import default_search_options, question_shape
@@ -198,6 +213,9 @@ class Deps:
     # may abstain, and once research has run code sends it to the writer
     # (contract.researches_first, writes_next).
     research_once: bool = False
+    # Where the run that holds this one ran (a report's section): every key its steps take starts
+    # there, so they match where the holding run keeps them, and no two of its runs share one.
+    at: tuple[int | str, ...] = ()
 
 
 # How v1's ask flags map to a run (plan: "How v1 flags map to v2"). The budgets
@@ -279,7 +297,7 @@ class AskState(TypedDict, total=False):
 
 def _meter(deps: Deps, client: Any, ledger: Sequence[Step], name: str) -> Metered:
     """A metered client for one sequential step: it may spend what the run has left."""
-    return Metered(client, shares(deps.budget, ledger, 1)[0], deps.deadline, name, position(),
+    return Metered(client, shares(deps.budget, ledger, 1)[0], deps.deadline, name, (*deps.at, *position()),
                    sink=deps.sink)
 
 
@@ -638,7 +656,7 @@ def researching(spec: AgentSpec) -> Any:
     def node(state: AskState, runtime: Runtime[Deps]) -> Command:
         deps = runtime.context
         queue = list(state.get("queue", []))[1:]
-        at = list(position())
+        at = [*deps.at, *position()]
         pending = list(state.get(spec.brief_from) or [])  # type: ignore[misc]
         task = pending[0] if pending else ""
         # Kept back: an answer's calls, and the calls each research step queued after it needs.
@@ -777,6 +795,7 @@ class ReportDeps:
     # Told each report event as it happens (the CLI's progress lines). Not LangGraph's
     # stream: a streamed run's waiter takes a thread of the pool --workers sizes.
     progress: Callable[[str, dict[str, Any]], None] | None = None
+    lost: tuple[Step, ...] = ()  # calls its stopped sessions made in nodes that never finished (graphs.run)
     sink: list[Step] | None = None
 
 
@@ -861,8 +880,9 @@ def section_team(brief: SectionBrief, runtime: Runtime[ReportDeps]) -> dict[str,
     """One section: a plain ask of its heading through the answer graph, through a
     connection of its own, since it may run on another thread. It returns only keys
     with a reducer: its result, kept under (index, round), and its ledger, each step
-    keyed where the section ran, so no two sections share a key. Its steps reach
-    the run's log however it ends (I5)."""
+    keyed from the start where the section ran (Deps.at), so no two sections share a
+    key and its own checkpoints hold them as the run does. Its steps reach the run's
+    log however it ends (I5)."""
     deps = runtime.context
     at = position(branch=brief["index"])
     taken: list[Step] = []
@@ -870,28 +890,32 @@ def section_team(brief: SectionBrief, runtime: Runtime[ReportDeps]) -> dict[str,
     try:
         with deps.scope.for_thread() as scope:
             state = ANSWER.invoke({"question": brief["heading"], "settings": {}},
-                                  context=section_deps(deps, scope, brief, taken))
+                                  context=section_deps(deps, scope, brief, taken, at=at))
     finally:
-        _log(deps, *(_under(at, step) for step in taken))
+        _log(deps, *taken)
     result = section_result(brief, state)
     _tell(deps, "section", index=result.index, heading=result.heading, status=result.status)
-    return {"sections": [result], "ledger": [_under(at, step) for step in state.get("ledger", [])]}
+    return {"sections": [result], "ledger": list(state.get("ledger", []))}
 
 
-def section_deps(deps: ReportDeps, scope: ScopedCorpus, brief: SectionBrief, sink: list[Step]) -> Deps:
+def section_deps(deps: ReportDeps, scope: ScopedCorpus, brief: SectionBrief, sink: list[Step], *,
+                 at: tuple[int | str, ...] = ()) -> Deps:
     """A section's context: a plain ask of its heading, taking v1's moves, with a
     model client of its own and the run's deadline, on the plain ask's budget, or
     ask --deep's when it was sent back or asked with --agents, or its share of the
-    report's, whichever is less. A section given instructions has its Lead asked
-    first, to read them."""
+    report's, whichever is less, less what its stopped sessions lost (I5). A section
+    given instructions has its Lead asked first, to read them. `at` is where it runs
+    (section_team), which every key of its steps starts with."""
     share = brief["allowance"]
     limits = SECOND_ROUND_BUDGET if brief["round"] or deps.deep else SECTION_BUDGET
-    budget = Budget(max_calls=_least(limits.max_calls, share.calls), max_tokens=_least(limits.max_tokens, share.tokens),
+    lost = spent(_lost_at(deps.lost, at))
+    budget = Budget(max_calls=_less(_least(limits.max_calls, share.calls), lost.calls),
+                    max_tokens=_less(_least(limits.max_tokens, share.tokens), lost.tokens),
                     max_attempts=limits.max_attempts)
     instructions = tuple(brief["instructions"])
     return Deps(scope=scope, embedder=deps.embedder, model=deps.section_model(brief["index"]), search=deps.search,
                 retrieval=deps.retrieval, subject_check=deps.subject_check, budget=budget, deadline=deps.deadline,
-                sink=sink, instructions=instructions, plain=not instructions, v1_moves=True)
+                sink=sink, instructions=instructions, plain=not instructions, v1_moves=True, at=tuple(at))
 
 
 def section_result(brief: SectionBrief, state: Mapping[str, Any]) -> SectionResult:
@@ -1027,9 +1051,15 @@ def _rounds(sections: Sequence[SectionResult]) -> dict[int, list[SectionResult]]
     return rounds
 
 
-def _under(at: Sequence[int | str], step: Step) -> Step:
-    """A step keyed where the graph that took it ran."""
-    return replace(step, key=(*at, *step.key))
+def _lost_at(lost: Sequence[Step], at: Sequence[int | str]) -> list[Step]:
+    """The lost calls (graphs.run) made where `at` names, by the start of their keys;
+    none for no place."""
+    return [step for step in lost if at and step.key[:len(at)] == tuple(at)]
+
+
+def _less(limit: int | None, used: int) -> int | None:
+    """A limit less what was used already, never below zero; None stays no limit."""
+    return None if limit is None else max(limit - used, 0)
 
 
 def _least(*limits: int | None) -> int | None:
@@ -1047,6 +1077,170 @@ def build_report(checkpointer: Any = None) -> Any:
     graph.add_node("finalize", finish_report)
     graph.add_edge(START, "editor")
     graph.add_edge("section_team", "review")
+    graph.add_edge("finalize", END)
+    return graph.compile(checkpointer=checkpointer)
+
+
+# -- the gaps graph ---------------------------------------------------------------------
+#
+#     prospector -> falsifier, one for each gap, one at a time -> finalize
+#
+# As in a report, code makes v1's moves (the M5 decisions): the models make v1's two
+# choices, the gaps the Prospector names and the queries each Falsifier writes, and code
+# runs the searches, the writer's first draft and the verdict, legal on its evidence (I6).
+
+PROSPECTOR_PASSAGES = 12  # what v1's Prospector reads of the topic (gaps.propose_gaps)
+FALSIFIER_PASSAGES = 6  # what each of a Falsifier's searches returns (gaps.falsify's per_query)
+
+
+@dataclass
+class GapsDeps:
+    """A gaps run's context, never checkpointed: whoever resumes a run supplies
+    it. `model` makes every call: the Prospector's and each Falsifier's queries,
+    the planner's, and the writer's draft. Every agent reads through `scope`, so a
+    paper it hides reaches none of them (I11). `claims`, when given, are falsified
+    as they are, with no gap proposed (the evaluation's frozen claims); `limit`
+    caps the gaps proposed, and `queries` each Falsifier's searches. `sink` is the
+    run's log of ledger steps, which graphs.run gives each run."""
+
+    scope: ScopedCorpus
+    embedder: Any
+    model: Any
+    claims: tuple[str, ...] = ()
+    limit: int = 4  # gaps --limit
+    queries: int = 4  # gaps --queries
+    budget: Budget = field(default_factory=Budget)
+    deadline: Deadline = field(default_factory=Deadline)
+    lost: tuple[Step, ...] = ()  # calls its stopped sessions made in nodes that never finished (graphs.run)
+    sink: list[Step] | None = None
+
+
+def gaps_deps(settings: Mapping[str, Any], scope: ScopedCorpus, embedder: Any, model: Any) -> GapsDeps:
+    """A gaps run's context from how it was asked: gaps' flags as plain values.
+    Its --hide is the scope's."""
+    return GapsDeps(scope=scope, embedder=embedder, model=model, limit=settings["limit"],
+                    queries=settings["queries"])
+
+
+class GapsState(TypedDict, total=False):
+    topic: str
+    claims: list[str]  # given: falsified as they are, with none proposed
+    gaps: list[str]  # the claims falsified, in order
+    rejected: list[str]  # proposed claims no single paper could disprove (gaps.checkable)
+    ledger: Annotated[list[Step], ledger_append]
+    findings: Annotated[list[GapFinding], keyed_append]  # by each gap's place in `gaps`
+    status: str
+    reason: str
+    settings: dict[str, Any]
+
+
+class GapBrief(TypedDict):
+    """What the Prospector sends a Falsifier: plain values and a record."""
+
+    index: int
+    topic: str
+    claim: str
+    allowance: Allowance
+
+
+def prospector(state: GapsState, runtime: Runtime[GapsDeps]) -> Command:
+    """The gaps to falsify: those given, or those v1's Prospector proposes from a
+    search of the topic, less those no single paper could disprove (v1's own call
+    and filter, gaps.prospect); then a Falsifier for each, each with an equal
+    share of what the budget has left."""
+    deps = runtime.context
+    ledger, steps = state.get("ledger", []), []
+    claims, rejected = list(state.get("claims") or []), []
+    if not claims:
+        meter = Metered(deps.model, shares(deps.budget, ledger, 1)[0], deps.deadline, "prospector", position(),
+                        sink=deps.sink)
+        with deps.scope.for_thread() as scope:
+            matches = scope.search(deps.embedder, state["topic"], limit=PROSPECTOR_PASSAGES, max_per_paper=2)
+        try:
+            proposed, rejected = prospect(meter.complete_text, state["topic"], matches, limit=deps.limit)
+        except OutOfBudget as stop:
+            return _finish(BUDGET_EXHAUSTED, {"ledger": meter.steps, "gaps": []},
+                           _out_of(deps, [*ledger, *meter.steps], stop))
+        claims, steps = [gap.claim for gap in proposed], meter.steps
+    update = {"gaps": claims, "rejected": rejected, "ledger": steps}
+    if not claims:
+        return Command(goto="finalize", update=update)
+    allowances = shares(deps.budget, [*ledger, *steps], len(claims))
+    return Command(goto=[Send("falsifier", GapBrief(index=index, topic=state["topic"], claim=claim, allowance=share))
+                         for index, (claim, share) in enumerate(zip(claims, allowances, strict=True))], update=update)
+
+
+def falsifier(brief: GapBrief, runtime: Runtime[GapsDeps]) -> dict[str, Any]:
+    """One gap, as v1's Falsifier tries it (gaps.falsify): its queries, the
+    searches code runs on them through the scope, and the writer's first draft on
+    what they found, which refutes the gap only with a verified citation. The
+    verdict is v1's, by code, and checked legal on its evidence (I6). A draft that
+    cannot be read refutes nothing, where v1 lost the run; one the budget cannot
+    pay for leaves the gap unproven, since nothing was tested."""
+    deps = runtime.context
+    gap, at = Gap(topic=brief["topic"], claim=brief["claim"]), position(branch=brief["index"])
+    steps: list[Step] = []
+    searches: list[str] = []
+    seen: dict[str, ChunkMatch] = {}
+    answer: Answer | None = None
+    stopped: OutOfBudget | None = None
+    try:
+        lost = _lost_at(deps.lost, at)  # calls a stopped session made here, counted against its share
+        asking = Metered(deps.model, brief["allowance"], deps.deadline, "falsifier", (*at, 0), before=lost,
+                         sink=deps.sink)
+        try:
+            searches = falsifier_queries(asking.complete_text, gap, queries=deps.queries)
+        finally:
+            steps += asking.steps
+        with deps.scope.for_thread() as scope:
+            for query in searches:
+                for match in scope.search(deps.embedder, query, limit=FALSIFIER_PASSAGES, max_per_paper=2):
+                    seen.setdefault(match.chunk.chunk_id, match)
+            if seen:
+                writing = Metered(deps.model, brief["allowance"], deps.deadline, "writer", (*at, 1),
+                                  before=[*lost, *steps], sink=deps.sink)
+                try:
+                    answer = answer_from_matches(
+                        scope, writing, gap.as_question(), list(seen.values()),  # type: ignore[arg-type]
+                        reflection=False)
+                except FormatError:
+                    answer = None
+                finally:
+                    steps += writing.steps
+    except OutOfBudget as stop:
+        stopped = stop
+    effort = effort_of(searches, seen)
+    found = judged(gap, effort, answer)
+    verdict, reason = found.verdict, found.reason
+    if stopped is not None:
+        verdict, reason = UNPROVEN, f"its share of the budget ran out before a draft was written ({stopped})"
+    if verdict not in legal_verdicts(refutation_verified=bool(answer and answer.citations),
+                                     queries=len(effort.queries), papers=len(effort.papers)):
+        raise ValueError(f"a {verdict} verdict is not legal on its evidence (I6)")
+    return {"ledger": steps, "findings": [GapFinding(
+        index=brief["index"], claim=gap.claim, verdict=verdict, status=BUDGET_EXHAUSTED if stopped else COMPLETE,
+        reason=reason, queries=effort.queries, papers=effort.papers, passages=effort.passages,
+        citation=found.citation if verdict == REFUTED else None)]}
+
+
+def finish_gaps(state: GapsState, runtime: Runtime[GapsDeps]) -> dict[str, Any]:
+    """The run's terminal state (I2): complete only if every falsification is;
+    otherwise its worst one's, and which gaps ended so."""
+    found = state.get("findings", [])
+    status = state.get("status") or (report_status(item.status for item in found) if found else COMPLETE)
+    reason = state.get("reason") or "; ".join(f"gap {item.index + 1} ended {item.status}: {item.reason}"
+                                              for item in found if item.status != COMPLETE)
+    return {"status": status, "reason": reason}
+
+
+def build_gaps(checkpointer: Any = None) -> Any:
+    require_checkpointable(GapsState, GapBrief)
+    graph = StateGraph(GapsState, context_schema=GapsDeps)
+    graph.add_node("prospector", prospector, destinations=("falsifier", "finalize"))
+    graph.add_node("falsifier", falsifier)
+    graph.add_node("finalize", finish_gaps)
+    graph.add_edge(START, "prospector")
+    graph.add_edge("falsifier", "finalize")
     graph.add_edge("finalize", END)
     return graph.compile(checkpointer=checkpointer)
 
@@ -1080,7 +1274,9 @@ class Outcome:
     """How a run ended (I2): its terminal state, what is shown, and why; for a
     report, what it shows of each section, in plan order. `error` is what failed
     a run that ended in `error`, for a front end to report as v1 reported a
-    failure; it is never checkpointed."""
+    failure; it is never checkpointed. `lost` are the calls its earlier, stopped
+    sessions made in nodes that never finished, which its ledger cannot hold:
+    every call it made is in one or the other, once (I5)."""
 
     status: str
     answer: Answer | None
@@ -1091,12 +1287,19 @@ class Outcome:
     state: dict[str, Any]
     error: Exception | None = None
     sections: tuple[SectionResult, ...] = ()
+    lost: tuple[Step, ...] = ()
+
+    @property
+    def cost(self) -> Cost:
+        """What the run spent over every session: its ledger and its lost calls."""
+        return spent([*self.ledger, *self.lost])
 
 
-def run(request: str | None, deps: Deps | ReportDeps, *, saver: Any = None, thread_id: str = "ask",
+def run(request: str | None, deps: Deps | ReportDeps | GapsDeps, *, saver: Any = None, thread_id: str = "ask",
         settings: Mapping[str, Any] | None = None, resume: bool = False) -> Outcome:
     """Ask a question through the answer graph, or, with ReportDeps, write a report
-    on a topic through the report graph; the one entry point.
+    on a topic through the report graph, or, with GapsDeps, propose a topic's gaps
+    and try to refute them through the gaps graph; the one entry point.
 
     A run with a checkpointer takes a thread of its own, and keeps `settings`
     (plain values: how it was asked) with its state, since Deps are never saved:
@@ -1110,19 +1313,22 @@ def run(request: str | None, deps: Deps | ReportDeps, *, saver: Any = None, thre
     failed node's included (I5). While it runs, this process holds it, and a run
     another process holds is refused (runtime.RunInProgress); each of its
     checkpoints names the session that wrote it, so its time is counted session
-    by session. A report's sections run `workers` at a time."""
-    report = isinstance(deps, ReportDeps)
-    turns = MAX_LEAD_TURNS if report else deps.max_turns
+    by session. A report's sections run `workers` at a time, and gaps one at a
+    time, as v1 falsifies them, on one model client."""
+    report, gapping = isinstance(deps, ReportDeps), isinstance(deps, GapsDeps)
+    turns = deps.max_turns if isinstance(deps, Deps) else MAX_LEAD_TURNS
     config: dict[str, Any] = {"configurable": {"thread_id": thread_id},
                               "recursion_limit": max(RECURSION_LIMIT, SUPERSTEPS_PER_TURN * turns),
                               "metadata": {SESSION: time.time()}}
-    if report:
-        config["max_concurrency"] = deps.workers
+    if report or gapping:
+        config["max_concurrency"] = deps.workers if isinstance(deps, ReportDeps) else 1
     with holding(saver, thread_id) if saver is not None else nullcontext():
         options: dict[str, Any] = {}
         used = 0.0
-        inputs: dict[str, Any] | None = {"topic" if report else "question": request,
+        inputs: dict[str, Any] | None = {"topic" if report or gapping else "question": request,
                                          "settings": dict(settings or {})}
+        if isinstance(deps, GapsDeps):
+            inputs["claims"] = list(deps.claims)
         if resume:
             if saver is None:
                 raise ValueError("only a run with a checkpoint file can be resumed")
@@ -1135,27 +1341,42 @@ def run(request: str | None, deps: Deps | ReportDeps, *, saver: Any = None, thre
             options["durability"] = "sync"
         if deps.deadline.at is None and deps.budget.max_seconds is not None:
             deps = replace(deps, deadline=Deadline.for_budget(deps.budget, used, clock=deps.deadline.clock))
-        if report and deps.workers > 1:
+        if isinstance(deps, ReportDeps) and deps.workers > 1:
             deps = replace(deps, embedder=Serialized(deps.embedder))
+        # The calls earlier sessions lost (I5): counted against the budget, and kept with the run.
+        lost = tuple(lost_steps(saver, thread_id)) if saver is not None and resume else ()
+        if lost:
+            gone = spent(lost)
+            deps = replace(deps, budget=replace(deps.budget, max_calls=_less(deps.budget.max_calls, gone.calls),
+                                                max_tokens=_less(deps.budget.max_tokens, gone.tokens)))
+            if not isinstance(deps, Deps):  # a section or falsifier counts its own against its share
+                deps = replace(deps, lost=lost)
         sink: list[Step] = []
         deps = replace(deps, sink=sink)
-        graph = build_report(saver) if report else build_ask(saver)
+        graph = build_report(saver) if report else build_gaps(saver) if gapping else build_ask(saver)
         try:
             state = graph.invoke(inputs, config, context=deps, **options)
-        except Exception as error:  # noqa: BLE001 - every failure ends in a terminal state
-            # A report's sections log their steps keyed where they ran, so only its own ledger is read.
-            saved = ([] if saver is None else list(graph.get_state(config).values.get("ledger", [])) if report
-                     else _steps_in(graph.get_state(config, subgraphs=True)))
-            steps = {step.key: step for step in (*saved, *sink)}
-            return Outcome(ERROR, None, None, f"{type(error).__name__}: {error}", None,
-                           tuple(steps[key] for key in sorted(steps)), {}, error)
+        except BaseException as stopped:  # noqa: BLE001 - every failure ends in a terminal state
+            # What the checkpoints hold, at every depth; any other call this session made was in a node
+            # that never finished, and is kept for when the run goes on (Ctrl-C too, which then goes on).
+            held = _steps_in(graph.get_state(config, subgraphs=True)) if saver is not None else []
+            if saver is not None:
+                keys = {step.key for step in held}
+                keep_lost(saver, thread_id, config["metadata"][SESSION],
+                          [step for step in sink if step.key not in keys])
+            if not isinstance(stopped, Exception):
+                raise
+            steps = {step.key: step for step in (*held, *sink)}
+            return Outcome(ERROR, None, None, f"{type(stopped).__name__}: {stopped}", None,
+                           tuple(steps[key] for key in sorted(steps)), {}, stopped, lost=lost)
         if saver is not None and state.get("status") in TERMINAL_STATES:
             saver.delete_thread(thread_id)
-    if report:
+            forget_lost(saver, thread_id)
+    if report or gapping:
         return Outcome(state["status"], None, None, state.get("reason", ""), None, tuple(state.get("ledger", ())),
-                       state, sections=tuple(state.get("shown", ())))
+                       state, sections=tuple(state.get("shown", ())), lost=lost)
     return Outcome(state["status"], state.get("result"), state.get("returned"),
-                   state.get("reason", ""), state.get("shown"), tuple(state.get("ledger", ())), state)
+                   state.get("reason", ""), state.get("shown"), tuple(state.get("ledger", ())), state, lost=lost)
 
 
 def as_report(outcome: Outcome, corpus: CorpusStore) -> Report:
@@ -1256,28 +1477,33 @@ def shown_passages(scope: ScopedCorpus, outcome: Outcome) -> list[ChunkMatch]:
 
 
 def _steps_in(snapshot: StateSnapshot) -> list[Step]:
-    """Every ledger step a run's checkpoints hold: the run's own, and those of an
-    agent stopped inside its node, which reach the run's ledger only when its node ends."""
-    steps = list(snapshot.values.get("ledger", []))
+    """Every ledger step a run's checkpoints hold, each once: the run's own, and,
+    at every depth, those of a graph stopped inside a node (an agent, a report's
+    section), which reach the run's ledger only when that node ends. Their keys
+    are the run's (Deps.at), so a step held at two depths is one step."""
+    steps = {step.key: step for step in snapshot.values.get("ledger", [])}
     for task in snapshot.tasks:
         if isinstance(task.state, StateSnapshot):
-            steps.extend(task.state.values.get("ledger", []))
-    return steps
+            steps.update((step.key, step) for step in _steps_in(task.state))
+    return [steps[key] for key in sorted(steps)]
 
 
-REQUESTS = {"ask": "question", "report": "topic"}  # what each kind of run is asked, by the key its state keeps
+REQUESTS = {"ask": "question", "report": "topic", "gaps": "topic"}  # what each kind of run is asked, by its key
 
 
 def kind_of(saver: Any, thread_id: str) -> str | None:
-    """Whether a thread holds an ask (a team run is one) or a report, read from its
-    latest checkpoint; None if it holds neither, or nothing."""
+    """Whether a thread holds an ask (a team run is one), a report or a gaps run,
+    read from its latest checkpoint: a question, or a topic, with claims to falsify
+    for gaps; None if it holds none of them, or nothing."""
     saved = saver.get_tuple({"configurable": {"thread_id": thread_id}})
     values = saved.checkpoint["channel_values"] if saved is not None else {}
-    return next((kind for kind, key in REQUESTS.items() if key in values), None)
+    if "question" in values:
+        return "ask"
+    return ("gaps" if "claims" in values else "report") if "topic" in values else None
 
 
 def _graph(kind: str, saver: Any) -> Any:
-    return build_report(saver) if kind == "report" else build_ask(saver)
+    return {"report": build_report, "gaps": build_gaps}.get(kind, build_ask)(saver)
 
 
 def saved_settings(saver: Any, thread_id: str, kind: str = "ask") -> tuple[str, dict[str, Any]] | None:
@@ -1318,8 +1544,8 @@ def stopped(saver: Any, kind: str = "ask") -> list[StoppedRun]:
         snapshot = graph.get_state({"configurable": {"thread_id": thread}}, subgraphs=True)
         values = snapshot.values
         found.append(StoppedRun(thread, datetime.fromisoformat(snapshot.created_at), values[REQUESTS[kind]],
-                                spent(_steps_in(snapshot)).calls, running(saver, thread),
-                                dict(values.get("settings") or {})))
+                                spent([*_steps_in(snapshot), *lost_steps(saver, thread)]).calls,
+                                running(saver, thread), dict(values.get("settings") or {})))
     return found
 
 
@@ -1330,3 +1556,4 @@ def discard(saver: Any, thread_id: str) -> None:
         raise ValueError(f"no stopped run {thread_id}")
     with holding(saver, thread_id):
         saver.delete_thread(thread_id)
+        forget_lost(saver, thread_id)

@@ -21,6 +21,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 import dataclasses
 from datetime import datetime
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -226,7 +227,8 @@ def require_checkpointable(*schemas: Any, records: Iterable[type] = RECORDS) -> 
 
 @contextmanager
 def checkpoints(path: Path, records: Iterable[type] = RECORDS) -> Iterator[SqliteSaver]:
-    """The checkpoint file every run, job and process shares, with its tables made.
+    """The checkpoint file every run, job and process shares, with its tables made:
+    LangGraph's, and one for the calls of nodes that never finished (keep_lost).
     WAL lets readers work beside a writer, and a writer waits BUSY_TIMEOUT for
     another instead of failing with "database is locked"."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -235,9 +237,41 @@ def checkpoints(path: Path, records: Iterable[type] = RECORDS) -> Iterator[Sqlit
         _use_wal(connection)
         saver = SqliteSaver(connection, serde=serializer(records))
         saver.setup()
+        with saver.lock, connection:
+            connection.execute("CREATE TABLE IF NOT EXISTS lost_steps (thread_id TEXT NOT NULL, session REAL NOT NULL, "
+                               "key TEXT NOT NULL, step TEXT NOT NULL, PRIMARY KEY (thread_id, session, key))")
         yield saver
     finally:
         connection.close()
+
+
+def keep_lost(saver: Any, thread_id: str, session: float, steps: Iterable[Step]) -> None:
+    """Keep the calls a run made in nodes that never finished, which reach no
+    checkpoint, for when it goes on (I5), all at once: one session's steps, each
+    once, so keeping them again counts nothing twice. `session` is when the
+    session began (SESSION)."""
+    rows = [(thread_id, session, json.dumps(list(step.key)), json.dumps(
+        {"key": list(step.key), "kind": step.kind, "name": step.name, "cost": dataclasses.asdict(step.cost)}))
+        for step in steps]
+    with saver.lock, saver.conn:
+        saver.conn.executemany("INSERT OR IGNORE INTO lost_steps VALUES (?, ?, ?, ?)", rows)
+
+
+def lost_steps(saver: Any, thread_id: str) -> list[Step]:
+    """The calls a run's stopped sessions made in nodes that never finished, the
+    earliest session first, each session's in the order kept."""
+    with saver.lock:
+        rows = saver.conn.execute("SELECT step FROM lost_steps WHERE thread_id = ? ORDER BY session, rowid",
+                                  (thread_id,)).fetchall()
+    steps = [json.loads(row[0]) for row in rows]
+    return [Step(key=tuple(step["key"]), kind=step["kind"], name=step["name"], cost=Cost(**step["cost"]))
+            for step in steps]
+
+
+def forget_lost(saver: Any, thread_id: str) -> None:
+    """Drop a run's lost calls, as its checkpoints go: it finished, or was discarded."""
+    with saver.lock, saver.conn:
+        saver.conn.execute("DELETE FROM lost_steps WHERE thread_id = ?", (thread_id,))
 
 
 def _use_wal(connection: sqlite3.Connection) -> None:

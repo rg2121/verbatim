@@ -4,13 +4,13 @@ The worker is a copy of the CLI's command paths, kept out of the CLI so v1 is no
 edited before it is pinned. A copy can drift, so each arm runs here beside the
 CLI on one scripted model and one fixture corpus, and both must make the same
 model calls in the same order and hand the same arguments to the same library
-functions. On the v2 branch a command the team has taken over (ask from M3, team
-from M4) is compared at the pinned commit only, where the v1 arm runs.
+functions. On the v2 branch every command the team has taken over (ask from M3,
+team from M4, report from M5, gaps from M6) is compared at the pinned commit only,
+where the v1 arm runs; here each arm still runs v1's code with the CLI's defaults.
 """
 
 from __future__ import annotations
 
-from collections import Counter
 from dataclasses import dataclass, field, is_dataclass
 import io
 import json
@@ -27,7 +27,7 @@ import v1_arms  # noqa: E402
 from verbatim import config  # noqa: E402
 from verbatim.answers import Usage  # noqa: E402
 from verbatim.corpus import CorpusStore, EmbeddingModel  # noqa: E402
-from verbatim.gaps import PROSPECTOR_SYSTEM, checkable  # noqa: E402
+from verbatim.gaps import checkable  # noqa: E402
 
 from helpers import chunked_corpus  # noqa: E402
 
@@ -173,13 +173,6 @@ def no_digest_lookup(monkeypatch):
     monkeypatch.setattr(v1_arms, "model_digests", lambda host: {"scripted": "sha256:feed"})
 
 
-def run_cli(monkeypatch, argv: list[str]) -> None:
-    from verbatim.cli import run
-
-    monkeypatch.setattr("sys.argv", ["verbatim", *argv])
-    run()
-
-
 def worker(corpus: CorpusStore, manifest=None) -> v1_arms.Worker:
     return v1_arms.Worker(corpus, llm=None, manifest=manifest or {})
 
@@ -248,36 +241,27 @@ def test_report_makes_v1s_report_agents_calls_with_the_clis_defaults(corpus_path
     assert via_worker.calls and result["sections"] and all(s["attempts"] for s in result["sections"])
 
 
-def test_gaps_falsifies_a_frozen_claim_as_the_cli_falsifies_a_proposed_one(
-    corpus_path, monkeypatch
-) -> None:
-    import verbatim.cli as cli
+def test_gaps_falsifies_a_frozen_claim_with_v1s_falsifier_visible_then_hidden(corpus_path, monkeypatch) -> None:
+    # On the v2 branch the CLI's gaps runs through v2's gaps graph (M6), so the worker is
+    # no longer compared with it here. That it makes the CLI's calls was shown at the
+    # pinned commit, where the v1 arm runs (this test there); here it still runs v1's
+    # falsifier on the frozen claim, with its paper visible and then hidden.
     import verbatim.gaps as gaps
 
     assert checkable(CLAIM)
-    real = gaps.falsify
-    via_cli = Log()
-    patch_clients(monkeypatch, via_cli, cli)
-    monkeypatch.setattr(gaps, "falsify", recording(via_cli, "falsify", real))
-    run_cli(monkeypatch, ["gaps", "transmon coherence", "--state", str(corpus_path)])
-
     via_worker = Log()
     patch_clients(monkeypatch, via_worker, v1_arms)
-    monkeypatch.setattr(v1_arms, "falsify", recording(via_worker, "falsify", real))
+    monkeypatch.setattr(v1_arms, "falsify", recording(via_worker, "falsify", gaps.falsify))
     with CorpusStore(corpus_path) as corpus:
         result = worker(corpus).gaps(
             {"topic": "transmon coherence", "claim": CLAIM, "arxiv_id": "2608.11111v1"}
         )
 
-    falsifying = [call for call in via_cli.calls if call[1] != PROSPECTOR_SYSTEM]
-    assert falsifying and via_worker.calls[: len(falsifying)] == falsifying
-    # The CLI proposes one gap and falsifies it with the paper visible; the
-    # worker does that, then again with the planted paper hidden.
     visible, hidden = via_worker.library
-    assert visible == via_cli.library[0]
-    assert hidden[2] != visible[2] and "2608.11111v1" in str(hidden[2])
-    assert Counter(via_worker.inits) == Counter(via_cli.inits)
-    assert set(result) >= {"planted", "visible", "hidden"}
+    assert visible[0] == hidden[0] == "falsify"
+    assert dict(visible[2])["queries"] == dict(hidden[2])["queries"] == v1_arms.GAPS_QUERIES
+    assert "2608.11111v1" in str(hidden[2]) and "2608.11111v1" not in str(visible[2])
+    assert via_worker.calls and set(result) >= {"planted", "visible", "hidden"}
 
 
 def test_the_worker_only_reads_the_store(corpus_path, monkeypatch) -> None:

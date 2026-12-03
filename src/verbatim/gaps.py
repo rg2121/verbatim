@@ -179,6 +179,18 @@ def propose_gaps(
 ) -> tuple[list[Gap], list[str]]:
     """The Prospector: propose gaps, returning them and the claims rejected as unfalsifiable."""
     matches = hybrid_search(corpus, embedder, topic, limit=passages, max_per_paper=2)
+    return prospect(complete, topic, matches, limit=limit)
+
+
+def prospect(
+    complete: Callable[[str, str], str],
+    topic: str,
+    matches: Sequence[ChunkMatch],
+    *,
+    limit: int = 5,
+) -> tuple[list[Gap], list[str]]:
+    """The Prospector's call on what a search of the topic found: the gaps it
+    proposes, and the claims rejected as unfalsifiable. No call with nothing found."""
     if not matches:
         return [], []
     held = "\n\n".join(
@@ -211,13 +223,7 @@ def falsify(
 
     `hidden` papers are filtered out of retrieval, to plant a gap with a known answer.
     """
-    reply = complete(FALSIFIER_SYSTEM, f"CLAIM: {gap.claim}")
-    searches = [m.group(1) for m in QUERY_LINE.finditer(reply or "")]
-    searches = list(dict.fromkeys(searches))[:queries]
-    if not searches:
-        # A Falsifier that writes no queries has not tried, whatever it says.
-        searches = [gap.claim]
-
+    searches = falsifier_queries(complete, gap, queries=queries)
     papers = PaperFilter(exclude_ids=tuple(hidden)) if hidden else None
     seen: dict[str, ChunkMatch] = {}
     for query in searches:
@@ -225,11 +231,7 @@ def falsify(
             corpus, embedder, query, limit=per_query, max_per_paper=2, papers=papers
         ):
             seen.setdefault(match.chunk.chunk_id, match)
-    effort = Effort(
-        queries=tuple(searches),
-        papers=tuple(dict.fromkeys(m.chunk.arxiv_id for m in seen.values())),
-        passages=len(seen),
-    )
+    effort = effort_of(searches, seen)
 
     answer: Answer | None = None
     if seen:
@@ -237,6 +239,30 @@ def falsify(
         answer = answer_from_matches(
             corpus, completion, gap.as_question(), list(seen.values()), reflection=False
         )
+    return judged(gap, effort, answer)
+
+
+def falsifier_queries(complete: Callable[[str, str], str], gap: Gap, *, queries: int = 4) -> list[str]:
+    """The Falsifier's call: its queries, each once, at most `queries` of them."""
+    reply = complete(FALSIFIER_SYSTEM, f"CLAIM: {gap.claim}")
+    searches = [m.group(1) for m in QUERY_LINE.finditer(reply or "")]
+    searches = list(dict.fromkeys(searches))[:queries]
+    # A Falsifier that writes no queries has not tried, whatever it says.
+    return searches or [gap.claim]
+
+
+def effort_of(searches: Sequence[str], seen: dict[str, ChunkMatch]) -> Effort:
+    """What the searches reached: the passages found, in the order found, once each."""
+    return Effort(
+        queries=tuple(searches),
+        papers=tuple(dict.fromkeys(m.chunk.arxiv_id for m in seen.values())),
+        passages=len(seen),
+    )
+
+
+def judged(gap: Gap, effort: Effort, answer: Answer | None) -> Finding:
+    """The verdict, by code: refuted by a verified citation, standing on the
+    effort floor, and unproven short of it."""
     if answer is not None and answer.citations:
         # A refutation is a verified citation or nothing.
         return Finding(
