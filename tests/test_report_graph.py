@@ -19,12 +19,22 @@ import pytest
 from helpers import chunked_corpus
 from test_ask_graph import Embedder, Model, chunk_of, cite
 from test_cli_ask import DECLINED
-from verbatim.agents.contract import ABSTAINED, BUDGET_EXHAUSTED, COMPLETE, ERROR
-from verbatim.agents.graphs import ReportDeps, as_report, recheck, run
-from verbatim.agents.runtime import checkpoints
+from verbatim.agents.contract import ABSTAINED, BUDGET_EXHAUSTED, COMPLETE, ERROR, PROTOCOL_FAILURE
+from verbatim.agents.graphs import (
+    ASK_BUDGET,
+    DEEP_BUDGET,
+    ReportDeps,
+    SectionBrief,
+    as_report,
+    recheck,
+    run,
+    section_deps,
+    shown_round,
+)
+from verbatim.agents.runtime import Deadline, checkpoints
 from verbatim.agents.scoped import ScopedCorpus
-from verbatim.agents.state import spent
-from verbatim.answers import answer_from_matches
+from verbatim.agents.state import Allowance, SectionResult, Tally, spent
+from verbatim.answers import Answer, answer_from_matches
 from verbatim.contracts import Budget
 from verbatim.corpus import CorpusStore
 from verbatim.report import plan_sections, render_markdown
@@ -128,6 +138,9 @@ def test_a_section_past_its_share_of_the_budget_marks_the_report_incomplete(stor
     assert outcome.status == BUDGET_EXHAUSTED
     assert outcome.reason == f'section 2, "{REGULARISE}", ended budget_exhausted: the run\'s 1 model calls are spent'
     assert spent(outcome.ledger).calls == 4
+    # With no calls left to write it again, it is not sent back.
+    assert [(item.index, item.round) for item in outcome.state["sections"]] == [(0, 0), (1, 0)]
+    assert outcome.state["consistency"].incomplete == (1,)
 
 
 def test_a_section_the_corpus_does_not_answer_leaves_the_report_complete(store) -> None:
@@ -135,6 +148,8 @@ def test_a_section_the_corpus_does_not_answer_leaves_the_report_complete(store) 
     outcome = report(store, Model(PLAN), sections)
     assert [item.status for item in outcome.sections] == [COMPLETE, ABSTAINED]
     assert (outcome.status, outcome.reason) == (COMPLETE, "") and outcome.sections[1].answer is None
+    # An abstention is a terminal answer, not an incomplete one: it is not sent back.
+    assert [(item.index, item.round) for item in outcome.state["sections"]] == [(0, 0), (1, 0)]
 
 
 def test_with_no_call_for_the_editor_the_report_ends_before_any_section(store) -> None:
@@ -275,6 +290,102 @@ def test_the_report_shows_no_quote_its_passage_no_longer_holds(store) -> None:
     assert outcome.sections[0].answer.citations == []
     assert [item.quoted_text for item in outcome.sections[0].answer.rejected] == [GOOD]
     assert len(outcome.sections[1].answer.citations) == 1
+
+
+# -- the review: code's one send-back, and I10's choice of round (M5b) -------------------
+
+
+def unreadable(store) -> Model:
+    """A section whose writer declines and whose Lead cannot reply in the format,
+    twice, so it ends incomplete (protocol); then, sent back, it is written."""
+    (other, dropout) = drafts(store)[1]
+    return Model(other, DECLINED, "Hello.", "Hello.", other, dropout)
+
+
+def test_a_section_that_ends_incomplete_goes_back_once_and_its_better_round_is_shown(store) -> None:
+    (subject, written), _ = drafts(store)
+    second = unreadable(store)
+    outcome = report(store, Model(PLAN), [Model(subject, written), second])
+    assert [(item.index, item.round, item.status) for item in outcome.state["sections"]] == [
+        (0, 0, COMPLETE), (1, 0, PROTOCOL_FAILURE), (1, 1, COMPLETE)]
+    # Sent back as a fresh plain ask: the subject check and the writer again.
+    assert [kind for kind, _, _ in second.calls] == ["judge", "complete", "text", "text", "judge", "complete"]
+    # Round 1's attempt dominates round 0's decline, so it is shown, and the report is complete.
+    assert [(item.round, item.status) for item in outcome.sections] == [(0, COMPLETE), (1, COMPLETE)]
+    assert (outcome.status, outcome.reason) == (COMPLETE, "")
+    assert outcome.sections[1].answer.text == f"{DROPOUT} [1]."
+    # Every call counted once, each round's steps keyed where that round ran.
+    second_steps = [step.key[:3] for step in outcome.ledger if step.key[1:3] == ("section_team", 1)]
+    assert len(set(second_steps)) == 2 and spent(outcome.ledger).calls == 1 + 2 + 6
+
+
+def test_a_section_goes_back_only_once(store) -> None:
+    (subject, written), (other, _) = drafts(store)
+    twice = Model(other, DECLINED, "Hello.", "Hello.", other, DECLINED, "Hello.", "Hello.")
+    outcome = report(store, Model(PLAN), [Model(subject, written), twice])
+    assert [(item.index, item.round) for item in outcome.state["sections"]] == [(0, 0), (1, 0), (1, 1)]
+    # Neither round's decline is better: the earliest is shown, and the report is incomplete.
+    assert outcome.sections[1].round == 0 and outcome.status == PROTOCOL_FAILURE
+    assert outcome.reason.startswith(f'section 2, "{REGULARISE}", ended incomplete_protocol_failure: ')
+
+
+class Late(Model):
+    """A section's model whose writer call takes the run past its deadline."""
+
+    def __init__(self, now: list[float], *replies: Any) -> None:
+        super().__init__(*replies)
+        self.now = now
+
+    def complete(self, system: str, user: str, schema: dict) -> Any:
+        self.now[0] = 1000.0
+        return super().complete(system, user, schema)
+
+
+def test_with_no_time_left_a_section_is_not_sent_back(store) -> None:
+    now = [0.0]
+    (subject, written), (other, _) = drafts(store)
+    outcome = report(store, Model(PLAN), [Model(subject, written), Late(now, other, DECLINED)],
+                     deadline=Deadline(at=100.0, clock=lambda: now[0]))
+    assert [(item.index, item.round, item.status) for item in outcome.state["sections"]] == [
+        (0, 0, COMPLETE), (1, 0, BUDGET_EXHAUSTED)]
+
+
+def test_a_section_sent_back_runs_on_ask_deeps_budget_or_its_share(store) -> None:
+    scope = ScopedCorpus(store)
+    deps = ReportDeps(scope=scope, embedder=Embedder(), model=Model(), section_model=lambda index: Model())
+
+    def budget(round_: int, share: Allowance) -> tuple[int | None, int | None]:
+        given = section_deps(deps, scope, SectionBrief(index=0, heading=TRANSLATE, round=round_, allowance=share), [])
+        return given.budget.max_calls, given.budget.max_attempts
+
+    assert budget(0, Allowance()) == (ASK_BUDGET.max_calls, ASK_BUDGET.max_attempts)
+    assert budget(1, Allowance()) == (DEEP_BUDGET.max_calls, DEEP_BUDGET.max_attempts)
+    assert budget(1, Allowance(calls=7)) == (7, DEEP_BUDGET.max_attempts)
+
+
+def round_result(round_: int, status: str, tally: Tally | None) -> SectionResult:
+    answer = None if tally is None else Answer(question=TRANSLATE, text=f"Round {round_}.", citations=[], rejected=[])
+    return SectionResult(index=0, heading=TRANSLATE, status=status, round=round_, answer=answer, tally=tally)
+
+
+def test_the_round_a_report_shows_is_the_first_by_i10s_rank_not_the_latest() -> None:
+    complete = round_result(1, COMPLETE, Tally(verified=1))
+    more = round_result(0, BUDGET_EXHAUSTED, Tally(verified=2, failed=1))
+    assert shown_round([more, complete]) is more  # neither dominates: the most verified first
+    assert shown_round([round_result(0, BUDGET_EXHAUSTED, Tally(verified=1, failed=1)), complete]) is complete
+    assert shown_round([round_result(0, BUDGET_EXHAUSTED, None), complete]) is complete  # the one with an attempt
+    nothing = [round_result(0, BUDGET_EXHAUSTED, None), round_result(1, PROTOCOL_FAILURE, None)]
+    assert shown_round(nothing) is nothing[1]  # with none, the latest
+
+
+def test_the_report_keeps_its_facts_across_sections(store) -> None:
+    first, second = chunk_of(store, FIRST), chunk_of(store, SECOND)
+    one = cite(f"{GOOD} [1].", (1, first, GOOD))
+    two = cite(f"{GOOD} [1]. {DROPOUT} [2].", (1, first, GOOD), (2, second, DROPOUT))
+    outcome = report(store, Model(PLAN), [Model("Translation", one), Model("Regularisation", two)])
+    facts = outcome.state["consistency"]
+    # Passages cited by more than one section, verified citations and papers per section, sections not complete.
+    assert (facts.shared, facts.verified, facts.papers, facts.incomplete) == (((first, (0, 1)),), (1, 2), (1, 2), ())
 
 
 # -- as v1 shows it ----------------------------------------------------------------------

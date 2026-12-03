@@ -14,6 +14,7 @@ from typing import Any
 from verbatim import tools
 from verbatim.agents import contract
 from verbatim.agents.scoped import ScopedCorpus
+from verbatim.agents.state import Consistency, SectionResult
 from verbatim.retrieval import default_search_options
 
 INSPECT_CHARACTERS = 6000
@@ -61,6 +62,23 @@ def search_chunks(corpus: ScopedCorpus, embedder: Any, query: str, *, limit: int
                             max_per_paper=3 if scope is None else None,
                             **{**default_search_options(), **(options or {})})
     return tools.passage_rows(corpus, [match.chunk for match in matches])  # type: ignore[arg-type]
+
+
+def report_consistency(sections: Sequence[SectionResult]) -> Consistency:
+    """Facts across a report's sections as shown, in plan order: the passages more
+    than one section cites, verified citations and papers per section, and the
+    sections not complete (contract.report_status reads abstained as complete)."""
+    cited: dict[str, list[int]] = {}
+    for section in sections:
+        if section.answer is not None:
+            for chunk_id in dict.fromkeys(citation.chunk_id for citation in section.answer.citations):
+                cited.setdefault(chunk_id, []).append(section.index)
+    return Consistency(
+        shared=tuple((chunk_id, tuple(indexes)) for chunk_id, indexes in sorted(cited.items()) if len(indexes) > 1),
+        verified=tuple(len(section.answer.citations) if section.answer else 0 for section in sections),
+        papers=tuple(section.answer.supporting_papers if section.answer else 0 for section in sections),
+        incomplete=tuple(section.index for section in sections
+                         if section.status not in (contract.COMPLETE, contract.ABSTAINED)))
 
 
 def inspect(corpus: ScopedCorpus, ids: Sequence[str]) -> list[dict[str, Any]]:

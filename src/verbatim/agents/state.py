@@ -112,6 +112,19 @@ class SectionResult(Record):
 
 
 @dataclass(frozen=True)
+class Consistency(Record):
+    """Facts across a report's sections, as shown, by plan index
+    (toolbox.report_consistency): each passage cited by more than one section,
+    with the sections citing it; each section's verified citations and the papers
+    they cite; and the sections not complete."""
+
+    shared: tuple[tuple[str, tuple[int, ...]], ...] = ()
+    verified: tuple[int, ...] = ()
+    papers: tuple[int, ...] = ()
+    incomplete: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
 class Allowance(Record):
     """A branch's share of what the run has left. None is unbounded."""
 
@@ -302,7 +315,7 @@ class Verification(Record):
 
 # Every record a checkpoint may hold; the serializer rebuilds these and no others.
 # v1's Answer and what it holds come with a checked draft.
-RECORDS: tuple[type, ...] = (Step, Found, Evidence, SectionResult, Allowance, Tally, Attempt,
+RECORDS: tuple[type, ...] = (Step, Found, Evidence, SectionResult, Consistency, Allowance, Tally, Attempt,
                              Next, Inspect, Final, Abstain, WriterBrief, Draft, CitationRecord,
                              CitationDecision, Verification, Note, ToolCall, Done, Turn, Cost,
                              Answer, Citation,

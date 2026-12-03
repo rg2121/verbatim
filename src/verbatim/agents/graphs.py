@@ -28,13 +28,16 @@ the second call of a retry included, and records it in the ledger after (I5);
 each of the Lead's decisions is a ledger step too, costing nothing, so its turns
 are counted whoever decides them.
 
-    editor -> section_team, one for each section, at once -> finalize
+    editor -> section_team, one for each section, at once -> review -> (section_team ->) finalize
 
 - editor (code): v1's report plan, v1's own call (report.plan_sections).
 - section_team: a plain ask of the section's heading through the answer graph,
   taking v1's moves, on its share of the report's budget.
-- finalize (code): every citation shown checked again, and the report's
-  terminal state, its worst section's (contract.report_status).
+- review (code): a section that ended incomplete goes back once, on ask --deep's
+  budget, as v1's report retries a section that failed.
+- finalize (code): which round of each section is shown (I10), every citation
+  shown checked again, the facts across sections (toolbox.report_consistency),
+  and the report's terminal state, its worst section's (contract.report_status).
 """
 
 from __future__ import annotations
@@ -114,7 +117,9 @@ from verbatim.agents.scoped import ScopedCorpus
 from verbatim.agents.state import (
     Abstain,
     Allowance,
+    Attempt,
     CitationRecord,
+    Consistency,
     Draft,
     Evidence,
     Final,
@@ -736,6 +741,8 @@ def _limits(meter: Metered, deadline: Deadline, attempts: int | None, research: 
 # writes a section from its own search.
 
 SECTION_BUDGET = ASK_BUDGET  # a section is a plain ask, on at most its share of the report's budget
+SECOND_ROUND_BUDGET = DEEP_BUDGET  # a section that ended incomplete goes back once, on ask --deep's budget
+SECOND_ROUND_MIN = 2  # the fewest calls a section is written in: the subject check and the writer
 
 
 @dataclass
@@ -769,6 +776,7 @@ class ReportState(TypedDict, total=False):
     ledger: Annotated[list[Step], ledger_append]
     sections: Annotated[list[SectionResult], keyed_append]  # every round of every section, by (index, round)
     shown: list[SectionResult]  # what the report shows of each section, in plan order, checked again
+    consistency: Consistency | None  # the facts across what it shows
     status: str
     reason: str
     settings: dict[str, Any]  # how the run was asked, plain values, so it can be resumed
@@ -826,12 +834,12 @@ def section_team(brief: SectionBrief, runtime: Runtime[ReportDeps]) -> dict[str,
 
 def section_deps(deps: ReportDeps, scope: ScopedCorpus, brief: SectionBrief, sink: list[Step]) -> Deps:
     """A section's context: a plain ask of its heading, taking v1's moves, with a
-    model client of its own and the run's deadline, on the plain ask's budget or its
-    share of the report's, whichever is less."""
-    share = brief["allowance"]
-    budget = Budget(max_calls=_least(SECTION_BUDGET.max_calls, share.calls),
-                    max_tokens=_least(SECTION_BUDGET.max_tokens, share.tokens),
-                    max_attempts=SECTION_BUDGET.max_attempts)
+    model client of its own and the run's deadline, on the plain ask's budget, or
+    ask --deep's when it was sent back, or its share of the report's, whichever is
+    less."""
+    share, limits = brief["allowance"], SECOND_ROUND_BUDGET if brief["round"] else SECTION_BUDGET
+    budget = Budget(max_calls=_least(limits.max_calls, share.calls), max_tokens=_least(limits.max_tokens, share.tokens),
+                    max_attempts=limits.max_attempts)
     return Deps(scope=scope, embedder=deps.embedder, model=deps.section_model(brief["index"]), search=deps.search,
                 retrieval=deps.retrieval, subject_check=deps.subject_check, budget=budget, deadline=deps.deadline,
                 sink=sink, plain=True, v1_moves=True)
@@ -874,20 +882,60 @@ def recheck(scope: ScopedCorpus, section: SectionResult) -> SectionResult:
     return replace(section, answer=replace(checked, rejected=[*answer.rejected, *checked.rejected]))
 
 
-def finish_report(state: ReportState, runtime: Runtime[ReportDeps]) -> dict[str, Any]:
-    """The report's terminal state (I2) and what it shows: each section's latest
-    round, every citation checked again. It is complete only if every section is
-    complete or abstained; otherwise it takes its worst section's state, and says
-    which sections ended so."""
+def review(state: ReportState, runtime: Runtime[ReportDeps]) -> Command:
+    """Code's review after each round (the M5 decisions): a section whose first
+    round ended incomplete goes back once, as a fresh plain ask, as v1's report
+    retries a section that failed, on ask --deep's budget or its share of what the
+    report has left. While time is left, as many go back, in plan order, as the
+    calls left can each write (SECOND_ROUND_MIN); then the report is finished."""
     deps = runtime.context
-    latest = {section.index: section for section in state.get("sections", [])}  # in (index, round) order
-    shown = [recheck(deps.scope, latest[index]) for index in sorted(latest)]
+    ledger = state.get("ledger", [])
+    back = [rounds[-1] for _, rounds in sorted(_rounds(state.get("sections", [])).items())
+            if rounds[-1].round == 0 and rounds[-1].status not in (COMPLETE, ABSTAINED)]
+    left = _calls_left(deps, ledger)
+    back = [] if deps.deadline.passed() else back if left is None else back[:left // SECOND_ROUND_MIN]
+    if not back:
+        return Command(goto="finalize")
+    get_stream_writer()({"event": "sent_back", "sections": [section.index for section in back]})
+    return Command(goto=[Send("section_team", SectionBrief(index=section.index, heading=section.heading, round=1,
+                                                           allowance=share))
+                         for section, share in zip(back, shares(deps.budget, ledger, len(back)), strict=True)])
+
+
+def shown_round(rounds: Sequence[SectionResult]) -> SectionResult:
+    """Which of a section's rounds a report shows (I10), never by which ended last:
+    of the rounds that returned an attempt, those no other dominates, counted as
+    shown, the first by rank (most verified citations, then fewest failed checks,
+    then fewest unbacked sentences, then the earliest); the latest round when none
+    returned one."""
+    answered = [section for section in rounds if section.answer is not None]
+    chosen = first_by_rank([Attempt(section.round + 1, section.tally) for section in answered
+                            if section.tally is not None])
+    return next((section for section in answered if section.round + 1 == chosen), rounds[-1])
+
+
+def finish_report(state: ReportState, runtime: Runtime[ReportDeps]) -> dict[str, Any]:
+    """The report's terminal state (I2) and what it shows: each section's round by
+    I10's rank, every citation checked again, and the facts across them. It is
+    complete only if every section is complete or abstained; otherwise it takes its
+    worst section's state, and says which sections ended so."""
+    deps = runtime.context
+    shown = [recheck(deps.scope, shown_round(rounds))
+             for _, rounds in sorted(_rounds(state.get("sections", [])).items())]
     status = state.get("status") or report_status(section.status for section in shown)
     reason = state.get("reason") or "; ".join(
         f'section {section.index + 1}, "{section.heading}", ended {section.status}: {section.reason}'
         for section in shown if section.status not in (COMPLETE, ABSTAINED))
     get_stream_writer()({"event": "report", "status": status, "sections": len(shown)})
-    return {"status": status, "reason": reason, "shown": shown}
+    return {"status": status, "reason": reason, "shown": shown, "consistency": toolbox.report_consistency(shown)}
+
+
+def _rounds(sections: Sequence[SectionResult]) -> dict[int, list[SectionResult]]:
+    """Each section's rounds in order, by plan index."""
+    rounds: dict[int, list[SectionResult]] = {}
+    for section in sections:  # kept in (index, round) order
+        rounds.setdefault(section.index, []).append(section)
+    return rounds
 
 
 def _under(at: Sequence[int | str], step: Step) -> Step:
@@ -906,9 +954,10 @@ def build_report(checkpointer: Any = None) -> Any:
     graph = StateGraph(ReportState, context_schema=ReportDeps)
     graph.add_node("editor", editor, destinations=("section_team", "finalize"))
     graph.add_node("section_team", section_team)
+    graph.add_node("review", review, destinations=("section_team", "finalize"))
     graph.add_node("finalize", finish_report)
     graph.add_edge(START, "editor")
-    graph.add_edge("section_team", "finalize")
+    graph.add_edge("section_team", "review")
     graph.add_edge("finalize", END)
     return graph.compile(checkpointer=checkpointer)
 
