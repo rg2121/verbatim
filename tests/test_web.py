@@ -10,20 +10,17 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
 from helpers import chunked_corpus
+from test_ask_graph import Model
+from test_cli_ask import DECLINED
+from verbatim.agents import runner
+from verbatim.agents.ask_graph import ASK_BUDGET, DEEP_BUDGET
+from verbatim.agents.runner import Outcome
+from verbatim.retrieval import default_search_options
 from verbatim.web import PAGE, create_app
 
-
-class StreamingScript:
-    """A scripted answering model with the streaming surface Ollama has."""
-
-    def __init__(self, fragments: list[str]) -> None:
-        self.fragments = fragments
-
-    def stream(self, system, user):
-        yield from self.fragments
-
-    def judge(self, system, user):
-        return "superconducting qubit decoherence"
+QUBITS = "Superconducting qubits decohere quickly."
+SUBJECT = "superconducting qubit decoherence"
+REVIEW = "What are superconducting qubits?\nHow quickly do qubits decohere?"  # the Editor's plan
 
 
 def sse_events(text: str) -> list[tuple[str, dict]]:
@@ -55,17 +52,36 @@ class StubEncoder:
         return [1.0, 0.0, 0.0]
 
 
-def ask_client(tmp_path: Path, fragments: list[str]) -> tuple[TestClient, str]:
-    with chunked_corpus(
-        tmp_path, {"2608.11111v1": ["Superconducting qubits decohere quickly."]}
-    ) as store:
-        chunk_id = list(store.iter_chunks())[0].chunk_id
-    app = create_app(
-        tmp_path / "corpus.db",
-        completion=StreamingScript(fragments),
-        encoder=StubEncoder(),
-    )
-    return TestClient(app), chunk_id
+def qubits(tmp_path: Path) -> str:
+    """One passage, written and closed: the app opens its own connections. Its chunk id."""
+    with chunked_corpus(tmp_path, {"2608.11111v1": [QUBITS]}) as store:
+        return list(store.iter_chunks())[0].chunk_id
+
+
+def cited(chunk_id: str, quote: str = QUBITS, text: str = "They decohere quickly [1].") -> dict:
+    return {"answer": text, "citations": [{"marker": 1, "chunk_id": chunk_id, "quoted_text": quote}]}
+
+
+def app_on(tmp_path: Path, model: Model) -> TestClient:
+    """The app on the corpus there, every model call answered from `model`'s script."""
+    return TestClient(create_app(tmp_path / "corpus.db", completion=model, encoder=StubEncoder()))
+
+
+def asked(tmp_path: Path, model: Model, **params) -> list[tuple[str, dict]]:
+    return sse_events(app_on(tmp_path, model).get("/api/ask", params={"q": "qubits", **params}).text)
+
+
+def captured(monkeypatch) -> dict:
+    """What the page hands runner.stream, the run itself left out."""
+    seen: dict = {}
+
+    def stream(request, deps, **options):
+        seen.update(request=request, deps=deps, **options)
+        return Outcome("complete", None, None, "", None, (), {})
+        yield  # a generator, as runner.stream is
+
+    monkeypatch.setattr(runner, "stream", stream)
+    return seen
 
 
 def client(tmp_path: Path) -> TestClient:
@@ -76,163 +92,76 @@ def client(tmp_path: Path) -> TestClient:
     return TestClient(create_app(tmp_path / "corpus.db"))
 
 
-def test_ask_streams_a_draft_and_finishes_with_a_verified_answer(tmp_path: Path) -> None:
-    fragments = ["ANSWER: They decohere quickly [1].\n", ""]
-    client_app, chunk_id = ask_client(tmp_path, fragments)
-    # The script cites the passage that really was retrieved, quoting exactly.
-    fragments[1] = f"CITE [1] {chunk_id} :: Superconducting qubits decohere quickly."
+def test_ask_streams_each_step_then_how_the_run_ended_and_the_checked_answer(tmp_path: Path) -> None:
+    chunk_id = qubits(tmp_path)
+    model = Model(SUBJECT, cited(chunk_id))
 
-    events = sse_events(client_app.get("/api/ask", params={"q": "qubits"}).text)
+    events = asked(tmp_path, model)
+
+    # What the team does as it does it; then how the run ended, first (I2), and what it shows.
+    assert [name for name, _ in events] == ["working", "working", "status", "passages", "answer", "subject", "done"]
+    assert [payload["step"] for name, payload in events if name == "working"] == [
+        "Searched the corpus: 1 passage", "Wrote attempt 1"]
+    shown = dict(events)
+    assert (shown["status"]["status"], shown["status"]["mark"]) == ("complete", None)
+    assert shown["answer"]["text"] == "They decohere quickly [1]."
+    assert [c["arxiv_id"] for c in shown["answer"]["citations"]] == ["2608.11111v1"]
+    assert shown["passages"]["passages"][0]["arxiv_id"] == "2608.11111v1"
+    assert shown["subject"]["subject"] == SUBJECT and "warn" in shown["subject"]
+    assert shown["done"]["team"] == "describer, writer" and shown["done"]["cost"].startswith("2 model calls")
+    assert [kind for kind, _, _ in model.calls] == ["judge", "complete"]  # v1's two calls
+
+
+def test_an_answer_short_of_complete_says_so_before_it_is_shown(tmp_path: Path) -> None:
+    qubits(tmp_path)
+
+    events = asked(tmp_path, Model(SUBJECT, DECLINED, "FINAL: 1"))
 
     names = [name for name, _ in events]
-    assert names[0] == "passages" and names.count("delta") == 2 and names[-1] == "done"
-    answer = next(payload for name, payload in events if name == "answer")
-    assert answer["text"] == "They decohere quickly [1]."
-    assert [c["arxiv_id"] for c in answer["citations"]] == ["2608.11111v1"]
-    assert answer["rejected"] == []
-    subject = next(payload for name, payload in events if name == "subject")
-    assert subject["subject"] == "superconducting qubit decoherence"
-    assert "warn" in subject and "closeness" in subject
+    assert names.index("status") < names.index("answer")
+    assert dict(events)["status"] == {"status": "abstained", "mark": "declined: the corpus does not answer this",
+                                      "reason": "the answer cites no passage"}
+    assert dict(events)["answer"]["text"] == "The passages do not say."
+    assert "The lead returned its answer" in [payload["step"] for name, payload in events if name == "working"]
 
 
-def test_ask_rejects_a_quote_the_passage_does_not_contain(tmp_path: Path) -> None:
-    fragments = ["ANSWER: Made up [1].\n", ""]
-    client_app, chunk_id = ask_client(tmp_path, fragments)
-    fragments[1] = f"CITE [1] {chunk_id} :: Qubits never decohere at all."
+def test_ask_shows_a_quote_the_passage_does_not_contain_as_unverified(tmp_path: Path) -> None:
+    # Its one repair, as v1 repairs a flagged draft, fails too: v1 keeps the first, marked.
+    wrong = cited(qubits(tmp_path), quote="Qubits never decohere at all.", text="Made up [1].")
 
-    events = sse_events(client_app.get("/api/ask", params={"q": "qubits"}).text)
+    answer = dict(asked(tmp_path, Model(SUBJECT, wrong, "It looks fine.", "Still fine.", wrong)))["answer"]
 
-    answer = next(payload for name, payload in events if name == "answer")
-    assert answer["citations"] == []
-    assert len(answer["rejected"]) == 1
+    assert answer["citations"] == [] and len(answer["rejected"]) == 1
     assert "[unverified]" in answer["text"]
 
 
-def test_ask_declines_when_nothing_is_retrieved(tmp_path: Path) -> None:
-    client_app, _ = ask_client(tmp_path, ["ANSWER: should never be asked\n"])
+def test_a_run_that_fails_ends_with_failed_then_done_and_never_looks_finished(tmp_path: Path) -> None:
+    qubits(tmp_path)
 
-    events = sse_events(
-        client_app.get("/api/ask", params={"q": "photosynthesis chlorophyll"}).text
-    )
+    events = asked(tmp_path, Model(RuntimeError("Cannot reach Ollama at http://localhost:11434")))
 
     names = [name for name, _ in events]
-    assert "delta" not in names  # no model call for an empty retrieval
-    answer = next(payload for name, payload in events if name == "answer")
-    assert answer["declined"] is True
+    assert names[-2:] == ["failed", "done"] and "answer" not in names and "status" not in names
+    assert dict(events)["failed"]["message"] == "RuntimeError: Cannot reach Ollama at http://localhost:11434"
 
 
-def test_ask_reports_a_model_that_ignored_the_format(tmp_path: Path) -> None:
-    client_app, _ = ask_client(tmp_path, ["I refuse to follow formats."])
+@pytest.mark.parametrize(("params", "check"), [
+    ({}, lambda deps: deps.plain and deps.budget == ASK_BUDGET),
+    ({"deep": "true"}, lambda deps: not deps.plain and deps.budget == DEEP_BUDGET),
+    # Kept to one paper, every passage may come from it, as v1's page had it; deep may be
+    # kept to one too, as the command allows.
+    ({"deep": "true", "arxiv_id": "2608.11111v1"},
+     lambda deps: deps.search["arxiv_id"] == "2608.11111v1" and deps.search["max_per_paper"] is None),
+])
+def test_the_page_asks_as_the_command_does(tmp_path: Path, monkeypatch, params, check) -> None:
+    seen = captured(monkeypatch)
+    qubits(tmp_path)
 
-    events = sse_events(client_app.get("/api/ask", params={"q": "qubits"}).text)
+    app_on(tmp_path, Model()).get("/api/ask", params={"q": "qubits", **params})
 
-    failed = next(payload for name, payload in events if name == "failed")
-    assert "format" in failed["message"]
-    assert [name for name, _ in events][-1] == "done"
-
-
-def _repairable_client(tmp_path: Path, monkeypatch, draft, revise) -> tuple[TestClient, str]:
-    """A client whose model writes `draft` and answers a repair with `revise(chunk_id)`."""
-    from verbatim import config
-
-    monkeypatch.setattr(config, "REFLECT", True)
-    with chunked_corpus(
-        tmp_path, {"2608.11111v1": ["Superconducting qubits decohere quickly."]}
-    ) as store:
-        chunk_id = list(store.iter_chunks())[0].chunk_id
-
-    class Repairing(StreamingScript):
-        def revise(self, system, user, schema):
-            return revise(chunk_id)
-
-    app = create_app(
-        tmp_path / "corpus.db", completion=Repairing(draft(chunk_id)), encoder=StubEncoder()
-    )
-    return TestClient(app), chunk_id
-
-
-def _fixed(chunk_id: str) -> dict:
-    return {"answer": "They decohere quickly [1].", "citations": [{
-        "marker": 1, "chunk_id": chunk_id, "quoted_text": "Superconducting qubits decohere quickly.",
-    }]}
-
-
-def test_a_flagged_draft_tells_the_page_before_the_repair_runs(tmp_path: Path, monkeypatch) -> None:
-    """A repair takes about as long as the draft, and the page would otherwise sit still."""
-    app, _ = _repairable_client(
-        tmp_path, monkeypatch,
-        lambda chunk_id: ["ANSWER: They decohere quickly [1].\n",
-                          f"CITE [1] {chunk_id} :: Qubits decohere very quickly."],
-        _fixed,
-    )
-
-    names = [name for name, _ in sse_events(app.get("/api/ask", params={"q": "qubits"}).text)]
-
-    assert names.index("repairing") < names.index("answer")
-
-
-def test_a_draft_the_check_passes_is_not_announced_as_repaired(tmp_path: Path, monkeypatch) -> None:
-    def never(chunk_id):
-        raise AssertionError("a clean draft is not sent back")
-
-    app, _ = _repairable_client(
-        tmp_path, monkeypatch,
-        lambda chunk_id: ["ANSWER: They decohere quickly [1].\n",
-                          f"CITE [1] {chunk_id} :: Superconducting qubits decohere quickly."],
-        never,
-    )
-
-    names = [name for name, _ in sse_events(app.get("/api/ask", params={"q": "qubits"}).text)]
-
-    assert "repairing" not in names and "answer" in names
-
-
-def test_a_model_that_ignores_the_format_twice_is_reported(tmp_path: Path, monkeypatch) -> None:
-    from verbatim.answers import FormatError
-
-    def refuses(chunk_id):
-        raise FormatError("did not answer in the expected format", "Still an essay.")
-
-    app, _ = _repairable_client(
-        tmp_path, monkeypatch, lambda chunk_id: ["I refuse to follow formats."], refuses,
-    )
-
-    events = sse_events(app.get("/api/ask", params={"q": "qubits"}).text)
-
-    failed = next(payload for name, payload in events if name == "failed")
-    assert "format" in failed["message"]
-    assert [name for name, _ in events][-1] == "done"
-
-
-def test_the_page_shows_a_repair_while_it_runs() -> None:
-    assert 'addEventListener("repairing"' in PAGE
-
-
-def test_with_reflection_on_the_final_answer_is_the_repaired_one(tmp_path: Path, monkeypatch) -> None:
-    """The page swaps the streamed draft for the final answer, so a repair lands there."""
-    from verbatim import config
-
-    monkeypatch.setattr(config, "REFLECT", True)
-    with chunked_corpus(
-        tmp_path, {"2608.11111v1": ["Superconducting qubits decohere quickly."]}
-    ) as store:
-        chunk_id = list(store.iter_chunks())[0].chunk_id
-
-    class Repairing(StreamingScript):
-        def revise(self, system, user, schema):
-            return {"answer": "They decohere quickly [1].", "citations": [{
-                "marker": 1, "chunk_id": chunk_id,
-                "quoted_text": "Superconducting qubits decohere quickly.",
-            }]}
-
-    draft = ["ANSWER: They decohere quickly [1].\n",
-             f"CITE [1] {chunk_id} :: Qubits decohere very quickly."]
-    app = create_app(tmp_path / "corpus.db", completion=Repairing(draft), encoder=StubEncoder())
-
-    events = sse_events(TestClient(app).get("/api/ask", params={"q": "qubits"}).text)
-
-    answer = next(payload for name, payload in events if name == "answer")
-    assert answer["rejected"] == [] and [c["arxiv_id"] for c in answer["citations"]] == ["2608.11111v1"]
+    assert seen["request"] == "qubits" and check(seen["deps"])
+    shared = default_search_options()
+    assert {name: seen["deps"].search[name] for name in shared} == shared  # as every front end searches
 
 
 def test_a_search_result_can_be_traced_back_to_its_paper(tmp_path: Path) -> None:
@@ -298,69 +227,32 @@ def test_a_follow_up_is_resolved_before_retrieval_and_never_sent_to_the_answer(
     tmp_path,
 ) -> None:
     """History may decide what is looked up. It may not decide what is claimed."""
-    import json
-
-    from fastapi.testclient import TestClient
-
-    from helpers import chunked_corpus
-    from verbatim.web import create_app
-
     with chunked_corpus(tmp_path, {"2608.11111v1": ["PPO clips its objective ratio."]}):
         pass  # written and closed; the app opens its own connection
-
-    seen: list[str] = []
-
-    class Recording(StreamingScript):
-        """Records every prompt, so the test can assert what the model saw."""
-
-        def complete_text(self, system: str, user: str) -> str:
-            seen.append(user)
-            return "Why does PPO clip its objective?"
-
-        def stream(self, system, user):
-            seen.append(user)
-            yield "ANSWER: It clips to bound the update.\n"
-
-    app = create_app(
-        tmp_path / "corpus.db", completion=Recording([]), encoder=StubEncoder()
-    )
+    model = Model("Why does PPO clip its objective?", "PPO's clipped objective", DECLINED, "FINAL: 1")
     history = json.dumps([{"question": "what is PPO?", "answer": "A policy method."}])
-    body = TestClient(app).get(
-        "/api/ask", params={"q": "why does it clip?", "history": history}
-    ).text
 
-    assert "event: resolved" in body
-    assert "Why does PPO clip its objective?" in body
-    # The rewrite call saw the history; the answering call never did.
-    assert any("what is PPO?" in prompt for prompt in seen[:1])
-    assert not any("A policy method." in prompt for prompt in seen[1:])
+    body = app_on(tmp_path, model).get("/api/ask", params={"q": "why does it clip?", "history": history}).text
+
+    assert "event: resolved" in body and "Why does PPO clip its objective?" in body
+    # The rewrite call saw the history; no call of the team's did.
+    (rewrite, *team) = [user for _, _, user in model.calls]
+    assert "what is PPO?" in rewrite
+    assert team and not any("A policy method." in prompt for prompt in team)
 
 
 def test_malformed_history_gives_a_single_turn_answer_rather_than_an_error(
     tmp_path,
 ) -> None:
-    from fastapi.testclient import TestClient
-
-    from helpers import chunked_corpus
-    from verbatim.web import create_app
-
-    with chunked_corpus(tmp_path, {"2608.11111v1": ["PPO clips its objective."]}):
-        pass  # written and closed; the app opens its own connection
-
-    class Stub(StreamingScript):
+    class NoRewrite(Model):
         def complete_text(self, system: str, user: str) -> str:
             raise AssertionError("malformed history must not trigger a rewrite")
 
-    app = create_app(
-        tmp_path / "corpus.db",
-        completion=Stub(["ANSWER: An answer.\n"]),
-        encoder=StubEncoder(),
-    )
-    body = TestClient(app).get(
-        "/api/ask", params={"q": "what is PPO?", "history": "{not json"}
-    ).text
+    chunk_id = qubits(tmp_path)
+    body = app_on(tmp_path, NoRewrite(SUBJECT, cited(chunk_id))).get(
+        "/api/ask", params={"q": "qubits", "history": "{not json"}).text
 
-    assert "event: resolved" not in body
+    assert "event: resolved" not in body and "event: answer" in body
 
 
 def test_requests_served_from_different_threads_each_work(tmp_path: Path) -> None:
@@ -371,17 +263,11 @@ def test_requests_served_from_different_threads_each_work(tmp_path: Path) -> Non
     from concurrent.futures import ThreadPoolExecutor
 
     from helpers import chunked_corpus
-    from verbatim.web import create_app
 
     with chunked_corpus(tmp_path, {"2608.11111v1": ["Dark matter haloes dominate."]}):
         pass
 
-    app = create_app(
-        tmp_path / "corpus.db",
-        completion=StreamingScript(["ANSWER: Something.\n"]),
-        encoder=StubEncoder(),
-    )
-    client = TestClient(app)
+    client = app_on(tmp_path, Model())
 
     def call(_: int) -> int:
         return client.get("/api/search", params={"q": "dark matter"}).status_code
@@ -404,9 +290,7 @@ def test_the_page_javascript_parses() -> None:
     script = "\n".join(re.findall(r"<script>(.*?)</script>", PAGE, re.S))
     assert script.strip()
 
-    # The escape that broke: `\n` inside the CITE regex must reach the browser
-    # as two characters, not as an actual newline splitting the literal.
-    assert "/\\n\\s*CITE" in script
+    # The escape that broke once: a regex literal split by a newline reaching the browser.
     assert not re.search(r"split\(/\s*$", script, re.M)
 
     node = shutil.which("node")
@@ -429,143 +313,66 @@ def test_every_element_the_script_addresses_exists_in_the_markup() -> None:
         assert f'id="{element}"' in markup, f"script uses #{element}, markup has no such id"
 
 
-class ReportScript:
-    """A model that plans two sections and cites the one passage that exists."""
-
-    def __init__(self, chunk_id: str, fail_on: str | None = None) -> None:
-        self.chunk_id = chunk_id
-        self.fail_on = fail_on
-
-    def complete_text(self, system, user):
-        # The fixture corpus has no vectors, so only the keyword leg can
-        # retrieve: the headings have to share a word with the passage.
-        return "What are superconducting qubits?\nHow quickly do qubits decohere?"
-
-    def complete(self, system, user, schema):
-        if self.fail_on and self.fail_on in user:
-            raise RuntimeError("Cannot reach Ollama at http://localhost:11434")
-        return {
-            "relevant": True,
-            "answer": "They decohere quickly [1].",
-            "citations": [{
-                "marker": 1,
-                "chunk_id": self.chunk_id,
-                "quoted_text": "Superconducting qubits decohere quickly.",
-            }],
-        }
-
-    def judge(self, system, user):
-        return "superconducting qubit decoherence"
+def reviewed(tmp_path: Path, *sections: tuple, **params) -> list[tuple[str, dict]]:
+    """`/api/report` on the one passage: the Editor plans REVIEW, then each section's
+    replies, in the order the sections are written, one at a time."""
+    chunk_id = qubits(tmp_path)
+    replies = [reply(chunk_id) if callable(reply) else reply for section in sections for reply in section]
+    return sse_events(app_on(tmp_path, Model(REVIEW, *replies)).get(
+        "/api/report", params={"topic": "decoherence", **params}).text)
 
 
-def report_client(tmp_path: Path, fail_on: str | None = None) -> TestClient:
-    with chunked_corpus(
-        tmp_path, {"2608.11111v1": ["Superconducting qubits decohere quickly."]}
-    ) as store:
-        chunk_id = list(store.iter_chunks())[0].chunk_id
-    return TestClient(create_app(
-        tmp_path / "corpus.db",
-        completion=ReportScript(chunk_id, fail_on),
-        encoder=StubEncoder(),
-    ))
+CLEAN = (SUBJECT, cited)  # a section written clean: its subject, then a verified answer
 
 
-def test_a_review_streams_each_section_as_it_lands(tmp_path: Path) -> None:
-    events = sse_events(
-        report_client(tmp_path).get("/api/report", params={"topic": "decoherence"}).text
-    )
+def test_a_review_streams_each_section_as_it_starts_then_each_as_shown(tmp_path: Path) -> None:
+    events = reviewed(tmp_path, CLEAN, CLEAN)
 
     names = [name for name, _ in events]
-    assert names.count("working") == 2 and names.count("section") == 2
-    # Sections arrive before the assembled review, which is the whole point.
-    assert names.index("section") < names.index("report")
-    assert names[-1] == "done"
-
+    assert names == ["working", "working", "status", "section", "section", "report", "done"]
+    working = [payload for name, payload in events if name == "working"]
+    assert working[0] == {"heading": "What are superconducting qubits?", "done": 1, "total": 2}
     first = next(payload for name, payload in events if name == "section")
-    assert first["heading"] == "What are superconducting qubits?"
+    assert (first["heading"], first["status"], first["mark"], first["round"]) == (
+        "What are superconducting qubits?", "complete", None, 1)
     assert [c["arxiv_id"] for c in first["citations"]] == ["2608.11111v1"]
     assert first["evidence"] and "Answered from" in first["evidence"][0]
-    # The trace the CLI ledger shows travels to the page too.
-    assert first["attempts"][0]["strategy"] == "hybrid"
-    assert first["shape"] == "definitional"
-
-    assembled = next(payload for name, payload in events if name == "report")
+    assembled = dict(events)["report"]
+    assert (assembled["complete"], assembled["sections"], assembled["mark"]) == (2, 2, None)
     assert "## What are superconducting qubits?" in assembled["markdown"]
-    assert "How this review was made" in assembled["ledger_markdown"]
+    assert "## How this review was made" in assembled["markdown"]
+    assert dict(events)["done"]["team"] == "editor, describer, writer, describer, writer"
 
 
-def test_a_section_that_fails_does_not_abort_the_stream(tmp_path: Path) -> None:
-    events = sse_events(
-        report_client(tmp_path, fail_on="How quickly").get(
-            "/api/report", params={"topic": "decoherence"}
-        ).text
-    )
+def test_a_section_sent_back_is_said_so_and_only_the_round_shown_is_shown(tmp_path: Path) -> None:
+    # The second's writer declines and its Lead cannot reply, twice: sent back, it is written.
+    unreadable = (SUBJECT, DECLINED, "Hello.", "Hello.")
 
+    events = reviewed(tmp_path, CLEAN, unreadable, CLEAN)
+
+    names = [name for name, _ in events]
+    assert names.index("sent_back") < names.index("status")
+    assert dict(events)["sent_back"] == {"sections": [2]}
     sections = [payload for name, payload in events if name == "section"]
-    assert len(sections) == 2
-    assert not sections[0]["declined"] and sections[1]["declined"]
-    assert sections[1]["outcome"].startswith("failed")
-    assert [name for name, _ in events][-1] == "done"
+    assert [(section["round"], section["status"]) for section in sections] == [(1, "complete"), (2, "complete")]
+    assert sections[1]["text"] == "They decohere quickly [1]."  # never the round it replaced
+
+
+def test_a_review_that_fails_ends_with_failed_then_done(tmp_path: Path) -> None:
+    events = reviewed(tmp_path, CLEAN, (RuntimeError("Cannot reach Ollama at http://localhost:11434"),))
+
+    names = [name for name, _ in events]
+    assert names[-2:] == ["failed", "done"] and "report" not in names and "section" not in names
 
 
 def test_the_review_endpoint_refuses_an_unbounded_request(tmp_path: Path) -> None:
-    client_app = report_client(tmp_path)
+    qubits(tmp_path)
+    client_app = app_on(tmp_path, Model())
 
     assert client_app.get("/api/report", params={"topic": ""}).status_code == 422
     assert client_app.get(
         "/api/report", params={"topic": "x", "sections": 50}
     ).status_code == 422
-
-
-def test_an_injected_model_is_never_supplemented_by_a_real_one(tmp_path: Path) -> None:
-    """The suite must not reach Ollama, and the route needs a tool caller."""
-    with chunked_corpus(
-        tmp_path, {"2608.22222v1": ["Superconducting qubits decohere quickly."]}
-    ) as store:
-        chunk_id = list(store.iter_chunks())[0].chunk_id
-    app = create_app(
-        tmp_path / "corpus.db",
-        completion=ReportScript(chunk_id),
-        encoder=StubEncoder(),
-    )
-
-    # Reaching a real Ollama would make this take a minute instead of a
-    # second; the suite's speed is the assertion.
-    from time import perf_counter
-
-    started = perf_counter()
-    with TestClient(app) as client_app:
-        events = sse_events(
-            client_app.get("/api/report", params={"topic": "x", "sections": 1}).text
-        )
-
-    assert perf_counter() - started < 5
-    # The scripted model cannot choose tools, so the agent rung stays unarmed
-    # rather than an Ollama client being built behind it.
-    section = next(payload for name, payload in events if name == "section")
-    agent_rungs = [a for a in section["attempts"] if a["strategy"] == "agent"]
-    assert all(a["route"] == "no tool-choosing model available" for a in agent_rungs)
-
-
-def test_the_review_cost_is_this_review_not_the_servers_lifetime() -> None:
-    from verbatim.answers import Usage
-    from verbatim.web import _cost_since, _usage_totals
-
-    class Counted:
-        def __init__(self) -> None:
-            self.usage = Usage()
-
-    model, caller = Counted(), Counted()
-    model.usage.record({"prompt_eval_count": 900, "eval_count": 100, "total_duration": 9_000_000_000})
-    before = _usage_totals(model, caller)
-    # This review: one answering call and one routing call.
-    model.usage.record({"prompt_eval_count": 10, "eval_count": 4, "total_duration": 1_000_000_000})
-    caller.usage.record({"prompt_eval_count": 5, "eval_count": 1, "total_duration": 500_000_000})
-
-    assert _cost_since(before, model, caller) == (
-        "2 model calls, 15 tokens in, 5 out, 1.5s in the model"
-    )
-    assert _cost_since(None, model) == "cost not reported"
 
 
 def test_health_reports_the_corpus_and_the_last_run_of_each_command(tmp_path: Path) -> None:
@@ -598,103 +405,6 @@ def test_health_reports_the_corpus_and_the_last_run_of_each_command(tmp_path: Pa
     }
 
 
-class LadderScript:
-    """A model that fails one rung and answers on the next."""
-
-    def __init__(self, chunk_id: str) -> None:
-        self.chunk_id = chunk_id
-        self.calls = 0
-
-    def complete(self, system, user, schema):
-        self.calls += 1
-        if self.calls == 1:
-            quote = "Qubits never decohere at all."
-        else:
-            quote = "Superconducting qubits decohere quickly."
-        return {
-            "answer": "They decohere quickly [1].",
-            "citations": [
-                {"marker": 1, "chunk_id": self.chunk_id, "quoted_text": quote}
-            ],
-        }
-
-    def stream(self, system, user):
-        raise AssertionError("deep mode must not stream a draft it may discard")
-
-    def judge(self, system, user):
-        return "superconducting qubit decoherence"
-
-
-def deep_client(tmp_path: Path) -> tuple[TestClient, LadderScript]:
-    with chunked_corpus(
-        tmp_path, {"2608.11111v1": ["Superconducting qubits decohere quickly."]}
-    ) as store:
-        chunk_id = list(store.iter_chunks())[0].chunk_id
-    model = LadderScript(chunk_id)
-    app = create_app(
-        tmp_path / "corpus.db", completion=model, encoder=StubEncoder()
-    )
-    return TestClient(app), model
-
-
-def test_deep_streams_the_rungs_it_tries_and_the_answer_it_accepts(
-    tmp_path: Path,
-) -> None:
-    """Rungs, not tokens."""
-    client_app, model = deep_client(tmp_path)
-
-    events = sse_events(
-        client_app.get("/api/ask", params={"q": "qubits", "deep": "true"}).text
-    )
-
-    names = [name for name, _ in events]
-    assert "delta" not in names
-    assert names.count("working") >= 2  # it retried rather than giving up
-    assert names[-1] == "done"
-
-    working = [payload for name, payload in events if name == "working"]
-    assert working[0]["strategy"] == "hybrid" and working[0]["rung"] == 1
-    assert working[1]["rung"] == 2
-
-    answer = next(payload for name, payload in events if name == "answer")
-    assert [c["arxiv_id"] for c in answer["citations"]] == ["2608.11111v1"]
-    assert answer["rejected"] == []
-
-    climb = next(payload for name, payload in events if name == "ladder")
-    assert climb["shape"] == "open"
-    assert climb["attempts"][0]["verdict"] == "retry"
-    assert climb["attempts"][1]["verdict"] == "accepted"
-    assert climb["outcome"] == "accepted"
-
-
-def test_deep_does_not_warn_about_a_subject_it_already_escalated_on(
-    tmp_path: Path,
-) -> None:
-    """Warning after escalating reports a failure that did not happen."""
-    client_app, _ = deep_client(tmp_path)
-
-    events = sse_events(
-        client_app.get("/api/ask", params={"q": "qubits", "deep": "true"}).text
-    )
-
-    subject = next(payload for name, payload in events if name == "subject")
-    assert subject["warn"] is False
-    assert subject["subject"] == "superconducting qubit decoherence"
-
-
-def test_plain_ask_still_streams_tokens(tmp_path: Path) -> None:
-    """The toggle is off by default and changes nothing when it is."""
-    fragments = ["ANSWER: They decohere quickly [1].\n", ""]
-    client_app, chunk_id = ask_client(tmp_path, fragments)
-    fragments[1] = f"CITE [1] {chunk_id} :: Superconducting qubits decohere quickly."
-
-    events = sse_events(client_app.get("/api/ask", params={"q": "qubits"}).text)
-
-    names = [name for name, _ in events]
-    assert names.count("delta") == 2
-    assert "working" not in names and "ladder" not in names
-
-
 def test_search_runs_the_graph_leg_the_other_front_ends_run(tmp_path: Path) -> None:
     """The page's search runs the same default graph leg as the other front ends."""
     from test_graph import TermEmbedder, graph_corpus
@@ -716,24 +426,12 @@ def test_a_follow_up_is_answered_as_the_question_it_was_resolved_to(
     """The writer answers the resolved question, as retrieval searched for it."""
     with chunked_corpus(tmp_path, {"2608.11111v1": ["PPO clips its objective ratio."]}):
         pass
-
-    prompts: list[str] = []
-
-    class Recording(StreamingScript):
-        def complete_text(self, system: str, user: str) -> str:
-            return "Why does PPO clip its objective?"
-
-        def stream(self, system, user):
-            prompts.append(user)
-            yield "ANSWER: It clips to bound the update.\n"
-
-    app = create_app(
-        tmp_path / "corpus.db", completion=Recording([]), encoder=StubEncoder()
-    )
+    model = Model("Why does PPO clip its objective?", "PPO's clipped objective", DECLINED, "FINAL: 1")
     history = json.dumps([{"question": "what is PPO?", "answer": "A policy method."}])
-    TestClient(app).get("/api/ask", params={"q": "why does it clip?", "history": history})
 
-    (prompt,) = prompts
+    app_on(tmp_path, model).get("/api/ask", params={"q": "why does it clip?", "history": history})
+
+    (prompt,) = [user for kind, _, user in model.calls if kind == "complete"]
     assert "Question: Why does PPO clip its objective?" in prompt
     assert "A policy method." not in prompt
 
@@ -814,27 +512,16 @@ def run_page(scenario: str, **data: object) -> dict:
 
 def test_a_review_section_cites_in_the_same_shape_as_an_answer(tmp_path: Path) -> None:
     """One renderer draws both, so both must send what it reads."""
-    fragments = ["ANSWER: They decohere quickly [1].\n", ""]
-    client_app, chunk_id = ask_client(tmp_path / "ask", fragments)
-    fragments[1] = f"CITE [1] {chunk_id} :: Superconducting qubits decohere quickly."
-    asked = sse_events(client_app.get("/api/ask", params={"q": "qubits decohere"}).text)
-    answered = next(payload for name, payload in asked if name == "answer")
+    chunk_id = qubits(tmp_path / "ask")
+    answered = dict(asked(tmp_path / "ask", Model(SUBJECT, cited(chunk_id))))["answer"]
 
-    reviewed = sse_events(
-        report_client(tmp_path / "report").get(
-            "/api/report", params={"topic": "decoherence"}
-        ).text
-    )
-    section = next(payload for name, payload in reviewed if name == "section")
+    section = next(payload for name, payload in reviewed(tmp_path / "report", CLEAN, CLEAN) if name == "section")
 
     assert set(section["citations"][0]) == set(answered["citations"][0])
 
 
 def test_the_page_renders_a_reviews_sources_in_full(tmp_path: Path) -> None:
-    reviewed = sse_events(
-        report_client(tmp_path).get("/api/report", params={"topic": "decoherence"}).text
-    )
-    section = next(payload for name, payload in reviewed if name == "section")
+    section = next(payload for name, payload in reviewed(tmp_path, CLEAN, CLEAN) if name == "section")
 
     seen = run_page(
         "report({ shown: text(renderSources(section.citations, 'r1')) });",
@@ -921,33 +608,74 @@ def test_a_listing_answer_is_shown_as_a_list() -> None:
     assert "Charge Paper" in seen["html"] and "Flux Paper" in seen["html"]
 
 
-def test_deep_mode_refuses_a_scope_it_cannot_honour(tmp_path: Path) -> None:
-    """Like the CLI, the API refuses deep mode with arxiv_id."""
-    client_app, _chunk_id = ask_client(tmp_path, ["ANSWER: unused\n"])
-    response = client_app.get(
-        "/api/ask", params={"q": "qubits", "deep": "true", "arxiv_id": "2608.11111v1"}
-    )
-
-    assert response.status_code == 400
-    assert "arxiv_id" in response.json()["detail"]
-
-
-@pytest.mark.parametrize("path", ["/api/search", "/api/ask"])
-def test_the_page_searches_as_every_front_end_does(tmp_path: Path, monkeypatch, path: str) -> None:
-    """The graph leg once reached the CLI and not this page; one default keeps them together."""
+def test_the_page_searches_as_every_front_end_does(tmp_path: Path, monkeypatch) -> None:
+    """The graph leg once reached the CLI and not this page; one default keeps them together.
+    (The page's answers search inside the graph, as the command's do.)"""
     import verbatim.web as web
     from verbatim import config
-    from verbatim.retrieval import default_search_options
 
     searched: dict = {}
     monkeypatch.setattr(config, "RERANKER", "colbert")
     monkeypatch.setattr(web, "hybrid_search", lambda *args, **options: searched.update(options) or [])
-    client_app, _ = ask_client(tmp_path, ["ANSWER: Nothing.\n"])
+    qubits(tmp_path)
 
-    client_app.get(path, params={"q": "how do qubits decohere?"})
+    app_on(tmp_path, Model()).get("/api/search", params={"q": "how do qubits decohere?"})
 
     shared = default_search_options()
     assert {name: searched[name] for name in shared} == shared
+
+
+def test_the_page_says_first_when_a_run_did_not_end_complete_and_when_nothing_was_written() -> None:
+    seen = run_page(r"""
+        const part = (block, name) => block.children.find((child) => (child.className || "").split(" ")[0] === name);
+        const declined = submit("what threads the ring?");
+        declined.emit("working", { step: "Searched the corpus: 8 passages" });
+        const during = part(document.getElementById("thread").children[0], "answer").textContent;
+        declined.emit("status", { status: "abstained", mark: "declined: the corpus does not answer this",
+                                  reason: "the answer cites no passage" });
+        declined.emit("answer", { text: "The passages do not say.", citations: [], rejected: [] });
+        declined.emit("done", { team: "describer, writer, lead", cost: "3 model calls" });
+        const first = document.getElementById("thread").children[0];
+        const empty = submit("what is charge?");
+        empty.emit("status", { status: "budget_exhausted", mark: "incomplete (budget)", reason: "out of calls" });
+        empty.emit("done", { team: "describer", cost: "1 model call" });
+        const second = document.getElementById("thread").children[1];
+        const how = first.children.find((child) => child.className === "how");
+        report({ during, banner: part(first, "banner").textContent, hidden: part(first, "banner").hidden,
+                 answer: part(first, "answer").className, empty: part(second, "answer").textContent,
+                 team: how.children.find((child) => child.className === "body").children.map((l) => l.textContent) });
+    """)
+
+    assert seen["during"] == "Searched the corpus: 8 passages…"
+    assert seen["banner"] == "declined: the corpus does not answer this: the answer cites no passage"
+    assert seen["hidden"] is False and seen["answer"] == "answer"
+    assert seen["empty"] == "No answer was written."
+    assert "Worked on by describer, writer, lead; 3 model calls." in seen["team"]
+
+
+def test_the_page_says_a_section_went_back_and_which_round_it_shows() -> None:
+    seen = run_page(r"""
+        document.getElementById("rt").value = "decoherence";
+        runReport({ preventDefault() {} });
+        const review = streams[streams.length - 1];
+        review.emit("sent_back", { sections: [2] });
+        const going = document.getElementById("reportstatus").textContent;
+        review.emit("status", { status: "complete", mark: null, reason: "" });
+        review.emit("section", { heading: "How quickly do qubits decohere?", text: "Fast [1].", citations: [],
+                                 rejected: 0, quotation_problems: [], status: "complete", mark: null,
+                                 reason: "", round: 2, evidence: [] });
+        review.emit("report", { complete: 2, sections: 2, markdown: "# decoherence" });
+        const card = document.getElementById("reportout").children[0];
+        const how = card.children.find((child) => child.className === "how");
+        report({ going, done: document.getElementById("reportstatus").textContent,
+                 cards: document.getElementById("reportout").children.length,
+                 how: how.children.find((child) => child.className === "body").children.map((l) => l.textContent) });
+    """)
+
+    assert seen["going"] == "Going back to section 2…"
+    assert seen["done"] == "Done. 2 of 2 sections complete."
+    assert seen["cards"] == 2  # the section, then the whole review as markdown: no banner when complete
+    assert "Written again: round 2 is the one shown." in seen["how"]
 
 
 def test_the_page_says_when_quotation_marks_were_removed() -> None:

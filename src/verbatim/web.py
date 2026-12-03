@@ -5,10 +5,10 @@ The page is one self-contained HTML file that makes no external requests.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
-import queue
 import threading
 from typing import Any
 
@@ -16,23 +16,12 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, StreamingResponse
 
 from verbatim import config
-from verbatim.answers import (
-    SYSTEM_PROMPT,
-    Answer,
-    OllamaToolCaller,
-    RoleCompletion,
-    answer_from_payload,
-    build_prompt,
-    parse_line_protocol,
-    subject_check,
-)
+from verbatim.answers import RoleCompletion
 from verbatim.chunking import chunker_fingerprint
 from verbatim.citations import render_locator
 from verbatim.conversation import Turn, standalone_question
 from verbatim.corpus import ChunkMatch, CorpusStore
 from verbatim.embedding import FastEmbedEmbedder
-from verbatim.orchestrator import orchestrate, work_section
-from verbatim.reflection import problem_count, reflect
 from verbatim.report import render_markdown
 from verbatim.retrieval import default_search_options, hybrid_search
 from verbatim.runs import last_run_per_command, recent_runs
@@ -47,59 +36,94 @@ def _event(name: str, payload: dict[str, Any]) -> str:
     return f"event: {name}\ndata: {json.dumps(payload)}\n\n"
 
 
-def _section_payload(section: Any, entry: Any) -> dict[str, Any]:
-    """One finished section, with the trace of how it was arrived at."""
+# What the Lead's decision shows on the page, as it is taken, by its action.
+LEAD_ACTIONS = {
+    "Next": "The lead chose the next step",
+    "Inspect": "The lead read passages again",
+    "Final": "The lead returned its answer",
+    "Abstain": "The lead abstained",
+}
+Shown = tuple[str, dict[str, Any]]
+
+
+def _counted(number: int, noun: str) -> str:
+    return f"{number} {noun}{'s' * (number != 1)}"
+
+
+def _ask_step(name: str, payload: dict[str, Any]) -> Shown | None:
+    """A step of the answer graph as the page shows it as it is taken, a `working`
+    line; None for one the page shows otherwise."""
+    if name == "searched":
+        line = f"Searched the corpus: {_counted(payload['passages'], 'passage')}"
+    elif name == "decided":
+        line = LEAD_ACTIONS.get(payload.get("action") or "", "The lead's reply could not be used")
+    elif name == "drafted":
+        line = f"Wrote attempt {payload['attempt']}"
+    elif name == "researched":
+        line = f"The {payload['agent']} found {_counted(payload['passages'], 'passage')}"
+    else:
+        return None
+    return "working", {"step": line}
+
+
+def _progress(run: Any, step: Callable[[str, dict[str, Any]], Shown | None]) -> Any:
+    """A streamed run (runner.stream) as the page's events, `step` saying what each
+    of the graph's shows, if anything; the run's Outcome is the value. A page that
+    goes away closes the run with it."""
+    try:
+        while True:
+            try:
+                name, payload = next(run)
+            except StopIteration as ended:
+                return ended.value
+            shown = step(name, payload)
+            if shown is not None:
+                yield _event(*shown)
+    finally:
+        run.close()
+
+
+def _status(outcome: Any) -> dict[str, Any]:
+    """How a run ended (I2), as every front end marks it."""
+    from verbatim.agents.contract import marking
+
+    return {"status": outcome.status, "mark": marking(outcome.status), "reason": outcome.reason}
+
+
+def _ended(outcome: Any) -> dict[str, Any]:
+    """`done`: which agents worked, and what the run cost (I5)."""
+    from verbatim.agents import runner
+
+    return {"team": runner.team_line(outcome), "cost": runner.spent_line(outcome.cost)}
+
+
+def _located(match: ChunkMatch) -> dict[str, Any]:
+    chunk = match.chunk
+    return {"arxiv_id": chunk.arxiv_id,
+            "locator": render_locator(chunk.source_kind, chunk.page_number, chunk.section_path)}
+
+
+def _section_card(section: Any, corpus: CorpusStore) -> dict[str, Any]:
+    """One section as the review shows it, in the round I10's rank chose: its
+    answer, what it rests on, and how its writing ended (I2)."""
+    from verbatim.agents.contract import ABSTAINED, marking
+    from verbatim.agents.report_graph import section_evidence
+
+    answer = section.answer
     return {
         "heading": section.heading,
-        "text": section.answer.text,
-        "declined": section.answer.declined,
-        "evidence": list(section.evidence_lines),
+        "text": answer.text if answer else "",
+        "declined": answer is None or answer.declined or section.status == ABSTAINED,
+        "evidence": list(section_evidence(corpus, section)),
         # The full citation, so the page renders review and answer sources alike.
-        "citations": [citation.to_dict() for citation in section.answer.citations],
-        "rejected": len(section.answer.rejected),
-        "quotation_problems": [problem.to_dict() for problem in section.answer.quotation_problems],
-        "shape": entry.shape,
-        "outcome": entry.outcome,
-        "attempts": [
-            {
-                "strategy": attempt.strategy,
-                "verified": attempt.verified,
-                "rejected": attempt.rejected,
-                "verdict": attempt.verdict,
-                "route": attempt.route,
-                "error": attempt.error,
-            }
-            for attempt in entry.attempts
-        ],
+        "citations": [citation.to_dict() for citation in answer.citations] if answer else [],
+        "rejected": len(answer.rejected) if answer else 0,
+        "quotation_problems": [problem.to_dict() for problem in answer.quotation_problems] if answer else [],
+        "status": section.status,
+        "mark": marking(section.status),
+        "reason": section.reason,
+        "round": section.round + 1,
     }
-
-
-def _usage_totals(*models: Any) -> tuple[int, int, int, float] | None:
-    """What these clients have counted so far, or None if none counts."""
-    counted = [getattr(model, "usage", None) for model in models]
-    present = [usage for usage in counted if usage is not None]
-    if not present:
-        return None
-    return (
-        sum(u.calls for u in present),
-        sum(u.prompt_tokens for u in present),
-        sum(u.output_tokens for u in present),
-        sum(u.seconds for u in present),
-    )
-
-
-def _cost_since(
-    before: tuple[int, int, int, float] | None, *models: Any
-) -> str:
-    """This run's cost, as the difference from a snapshot; served clients count for the whole process."""
-    after = _usage_totals(*models)
-    if before is None or after is None:
-        return "cost not reported"
-    calls, prompt, output, seconds = (a - b for a, b in zip(after, before, strict=True))
-    return (
-        f"{calls} model call{'s' if calls != 1 else ''}, "
-        f"{prompt:,} tokens in, {output:,} out, {seconds:.1f}s in the model"
-    )
 
 
 def _turns(history: str | None) -> list[Turn]:
@@ -143,7 +167,6 @@ def create_app(
     embedding_model: str | None = None,
     completion: Any = None,
     encoder: Any = None,
-    tool_caller: Any = None,
 ) -> Any:
     """Build the application; tests inject `completion` and `encoder`.
 
@@ -197,21 +220,17 @@ def create_app(
                     resources["completion"] = RoleCompletion()
             return resources["completion"]
 
-    def routing() -> Any:
-        """The tool-choosing model for the orchestrator's last rung."""
-        with building:
-            if "caller" not in resources:
-                if tool_caller is not None:
-                    resources["caller"] = tool_caller
-                elif completion is not None:
-                    # An injected model is the whole backend: never build an
-                    # Ollama caller behind it.
-                    resources["caller"] = (
-                        completion if hasattr(completion, "choose_tool") else None
-                    )
-                else:
-                    resources["caller"] = OllamaToolCaller(config.role_model("planner"))
-            return resources["caller"]
+    def run_model() -> Any:
+        """A run's model clients, its own, so its ledger counts its calls alone (I5);
+        the injected one in tests, never supplemented by a real one."""
+        return completion if completion is not None else RoleCompletion()
+
+    def command_settings(command: str, *flags: str) -> dict[str, Any]:
+        """A command's settings, as `verbatim` asks it on this corpus and embedding model."""
+        from verbatim.cli import ask_settings, build_parser, report_settings
+
+        parsed = build_parser().parse_args([command, "--state", str(database), "--model", model_name, *flags])
+        return ask_settings(parsed) if command == "ask" else report_settings(parsed)
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def index() -> str:
@@ -295,75 +314,55 @@ def create_app(
         sections: int = Query(4, ge=1, le=MAX_SECTIONS),
         passages: int = Query(6, ge=1, le=MAX_LIMIT),
         agents: bool = Query(
-            True,
-            description=(
-                "Route each section by shape and escalate through strategies "
-                "when the verifier rejects one. False runs a single rung."
-            ),
+            False,
+            description="Write every section on the larger budget ask's deep has, as `verbatim report --agents`; "
+                        "slower",
         ),
     ) -> Any:
-        """Write a sectioned review, streaming each section as it is written.
+        """Write a sectioned review through v2's report graph, as `verbatim report`
+        does, streamed as server-sent events: `working` as each section starts and
+        `sent_back` when the review sends sections back; then how the review ended,
+        first (`status`, with its mark when it is not complete; I2), each section as
+        the review shows it (`section`: only the round it shows, never one a later
+        round replaced), the whole review (`report`), and `done` with the team and
+        what it cost. A run that fails ends with `failed` before `done`."""
+        from verbatim.agents import report_graph, runner
+        from verbatim.agents.contract import COMPLETE, ERROR
+        from verbatim.agents.scoped import ScopedCorpus
 
-        Events: `working` when a section starts, `section` when it is checked,
-        `report` with the markdown and ledger, then `done`. The work runs on
-        its own thread and corpus connection, feeding the stream through a queue.
-        """
-        events: queue.Queue = queue.Queue()
-        model = answering()
-        encoder_for_run = embedder()
-        caller = routing()
-        # This review's cost, not the server's lifetime total.
-        before = _usage_totals(model, caller)
+        asked = command_settings("report", "--sections", str(sections), "--passages", str(passages),
+                                 *(["--agents"] if agents else []))
+        planned: list[str] = []
 
-        def run() -> None:
-            # Its own connection: this runs on a new thread.
-            try:
-                with CorpusStore(database) as own:
-                    built, ledger = orchestrate(
-                        own,
-                        encoder_for_run,
-                        model,
-                        lambda system, user: model.complete_text(system, user),
-                        topic,
-                        caller=caller if agents else None,
-                        max_sections=sections,
-                        per_section=passages,
-                        ladder=None if agents else ("hybrid",),
-                        on_section=lambda heading, done, total: events.put(
-                            ("working", {"heading": heading, "done": done, "total": total})
-                        ),
-                        on_section_done=lambda section, entry: events.put(
-                            ("section", _section_payload(section, entry))
-                        ),
-                    )
-                    events.put((
-                        "report",
-                        {
-                            "topic": built.topic,
-                            "markdown": render_markdown(built, ledger=ledger),
-                            "ledger_markdown": ledger.render_markdown(),
-                            "escalations": ledger.escalations,
-                            # Each section's outcome; escalations alone cannot show it.
-                            "outcomes": [entry.outcome for entry in ledger.sections],
-                        },
-                    ))
-            # Broad on purpose: otherwise a failure would end the stream with
-            # `done` and a half-written review would look finished.
-            except Exception as error:  # noqa: BLE001 - see above
-                events.put(("failed", {"message": f"{type(error).__name__}: {error}"}))
-            finally:
-                events.put(None)
+        def step(name: str, payload: dict[str, Any]) -> Shown | None:
+            if name == "planned":
+                planned[:] = payload["sections"]
+            elif name == "working":
+                return "working", {"heading": payload["heading"], "done": payload["index"] + 1, "total": len(planned)}
+            elif name == "sent_back":
+                return "sent_back", {"sections": [index + 1 for index in payload["sections"]]}
+            return None
 
         def stream() -> Any:
-            worker = threading.Thread(target=run, name="report", daemon=True)
-            worker.start()
-            while True:
-                item = events.get()
-                if item is None:
-                    break
-                name, payload = item
+            with ScopedCorpus.per_thread(database) as scope:
+                deps = report_graph.report_deps(asked, scope, embedder(), run_model(), lambda index: run_model())
+                outcome = yield from _progress(runner.stream(topic, deps), step)
+            # Read in one step: between two events the page may be served from another thread.
+            if outcome.status == ERROR:
+                shown: list[Shown] = [("failed", {"message": outcome.reason})]
+            else:
+                store, ended = corpus(), _status(outcome)
+                lead = f"[{ended['mark']}] {outcome.reason}".rstrip() if ended["mark"] else ""
+                document = render_markdown(report_graph.as_report(outcome, store),
+                                           ledger=report_graph.ReportTrace(outcome))
+                shown = [("status", ended),
+                         *(("section", _section_card(section, store)) for section in outcome.sections),
+                         ("report", {"topic": topic, **ended, "markdown": f"{lead}\n\n{document}" if lead else document,
+                                     "complete": sum(section.status == COMPLETE for section in outcome.sections),
+                                     "sections": len(outcome.sections)})]
+            for name, payload in shown:
                 yield _event(name, payload)
-            yield _event("done", {"cost": _cost_since(before, model, caller)})
+            yield _event("done", _ended(outcome))
 
         return StreamingResponse(
             stream(),
@@ -378,89 +377,6 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"No paper {arxiv_id} in this corpus")
         return found.to_dict()
 
-    def _deep_answer(asked: str, original: str) -> Any:
-        """Answer by climbing the ladder, streaming each rung rather than tokens.
-
-        A draft that a retry replaces must never be shown, so the answer is sent
-        only once a rung is accepted. Runs on its own thread, as `/api/report` does.
-        """
-        events: queue.Queue = queue.Queue()
-        model = answering()
-        encoder_for_run = embedder()
-        caller = routing()
-        before = _usage_totals(model, caller)
-
-        def run() -> None:
-            try:
-                with CorpusStore(database) as own:
-                    section, ledger = work_section(
-                        own, encoder_for_run, model, asked,
-                        caller=caller,
-                        per_section=config.ASK_PASSAGES,
-                        max_per_paper=config.ASK_MAX_PER_PAPER,
-                        on_attempt=lambda strategy, rung, rungs: events.put(
-                            ("working", {"strategy": strategy, "rung": rung,
-                                         "rungs": rungs})
-                        ),
-                    )
-                    answer = section.answer
-                    events.put(("answer", answer.to_dict()))
-                    events.put((
-                        "ladder",
-                        {
-                            "shape": ledger.shape,
-                            "outcome": ledger.outcome,
-                            "attempts": [
-                                {
-                                    "strategy": a.strategy,
-                                    "verdict": a.verdict,
-                                    "passages": a.passages,
-                                    "verified": a.verified,
-                                    "closeness": a.closeness,
-                                    "error": a.error,
-                                }
-                                for a in ledger.attempts
-                            ],
-                        },
-                    ))
-                    events.put((
-                        "subject",
-                        {
-                            "subject": section.subject,
-                            "closeness": (
-                                None if section.subject_closeness is None
-                                else round(section.subject_closeness, 3)
-                            ),
-                            # The ladder already retried on a low subject score,
-                            # so the accepted answer is not warned about.
-                            "warn": False,
-                        },
-                    ))
-            # Broad on purpose, as in `/api/report`.
-            except Exception as error:  # noqa: BLE001 - see above
-                events.put(("failed", {"message": str(error)}))
-            finally:
-                events.put(None)
-
-        def stream() -> Any:
-            if asked != original:
-                yield _event("resolved", {"question": asked})
-            worker = threading.Thread(target=run, name="ask-deep", daemon=True)
-            worker.start()
-            while True:
-                item = events.get()
-                if item is None:
-                    break
-                name, payload = item
-                yield _event(name, payload)
-            yield _event("done", {"cost": _cost_since(before, model, caller)})
-
-        return StreamingResponse(
-            stream(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
-
     @app.get("/api/ask")
     def ask(
         q: str = Query(min_length=1, description="The question to answer"),
@@ -474,111 +390,58 @@ def create_app(
         ),
         deep: bool = Query(
             False,
-            description=(
-                "Escalate when an answer has no verified citation or drifts "
-                "off-subject: route by question shape and climb the retrieval "
-                "ladder. Streams rungs instead of tokens, because an attempt "
-                "that gets retried must not have been shown as the answer."
-            ),
+            description="A larger budget, for the lead to have more researched, as `verbatim ask --deep`; slower",
         ),
     ) -> Any:
-        """Answer a question as a stream of server-sent events.
+        """Answer a question through v2's team, as `verbatim ask` does, streamed as
+        server-sent events: a `working` line as the team takes each step; then how
+        the run ended, first (`status`, with its mark when it is not complete; I2),
+        the passages the answer rests on, the answer as shown, what those passages
+        are about (`subject`), and `done` with the team and what it cost. A run that
+        fails ends with `failed` before `done`. A follow-up is first resolved against
+        `history` into a standalone question, shown to the reader; the history never
+        reaches the team. Kept to one paper, every passage may come from it, as v1's
+        page had it."""
+        from verbatim.agents import ask_graph, runner
+        from verbatim.agents.contract import ERROR
+        from verbatim.agents.scoped import ScopedCorpus
 
-        The draft streams as the model writes; the final `answer` event replaces
-        it with the verified text and citations. A follow-up is first resolved
-        against `history` into a standalone question, shown to the reader; the
-        history never reaches the model that writes the answer.
-        """
-        if deep and arxiv_id is not None:
-            # Refused rather than ignored, as in the CLI.
-            raise HTTPException(
-                status_code=400,
-                detail="arxiv_id has no effect with deep: each rung of the "
-                "ladder sets its own retrieval. Drop one of the two.",
-            )
         turns = _turns(history)
         asked = standalone_question(
             lambda system, user: answering().complete_text(system, user), turns, q
         ) if turns else q
-        if deep:
-            return _deep_answer(asked, q)
-        matches = hybrid_search(
-            corpus(), embedder(), asked,
-            limit=config.ASK_PASSAGES,
-            arxiv_id=arxiv_id,
-            max_per_paper=config.ASK_MAX_PER_PAPER if arxiv_id is None else None,
-            **default_search_options(),
-        )
-        papers = corpus().papers_by_id(sorted({m.chunk.arxiv_id for m in matches}))
+        options = command_settings("ask", *(["--deep"] if deep else []),
+                                   *(["--arxiv-id", arxiv_id] if arxiv_id else []))
+        if arxiv_id:
+            options["max_per_paper"] = None
 
-        def events() -> Any:
+        def stream() -> Any:
             if asked != q:
                 # Show the question actually looked up, so the reader can dispute it.
                 yield _event("resolved", {"question": asked})
-            yield _event(
-                "passages",
-                {
-                    "passages": [
-                        {
-                            "arxiv_id": m.chunk.arxiv_id,
-                            "locator": render_locator(
-                                m.chunk.source_kind, m.chunk.page_number, m.chunk.section_path
-                            ),
-                        }
-                        for m in matches
-                    ]
-                },
-            )
-            if not matches:
-                yield _event(
-                    "answer",
-                    Answer(
-                        question=asked,
-                        text="No passages in the corpus match this question.",
-                        citations=[], rejected=[], declined=True,
-                    ).to_dict(),
-                )
-                yield _event("done", {})
-                return
-            collected: list[str] = []
-            try:
-                for fragment in answering().stream(SYSTEM_PROMPT, build_prompt(asked, matches)):
-                    collected.append(fragment)
-                    yield _event("delta", {"text": fragment})
-                reply = "".join(collected)
-                payload = parse_line_protocol(reply)
-                if config.REFLECT:
-                    if payload is None or problem_count(
-                        answer_from_payload(asked, matches, payload, papers)
-                    ):
-                        yield _event("repairing", {})
-                    # The final answer replaces the streamed draft, so a repair lands there.
-                    answer = reflect(answering(), asked, matches, papers, payload, reply).answer
-                elif payload is None:
-                    raise RuntimeError("The model did not answer in the expected format.")
+            with ScopedCorpus.per_thread(database) as scope:
+                deps = ask_graph.ask_deps(options, scope, embedder(), run_model())
+                outcome = yield from _progress(runner.stream(asked, deps), _ask_step)
+                # Read in one step: between two events the page may be served from another thread.
+                if outcome.status == ERROR:
+                    shown: list[Shown] = [("failed", {"message": outcome.reason})]
                 else:
-                    answer = answer_from_payload(asked, matches, payload, papers)
-                yield _event("answer", answer.to_dict())
-                # After the answer: the check costs a model call and rarely warns.
-                subject, closeness = subject_check(answering(), embedder(), asked, matches)
-                # Always sent, so the page stops waiting; no warning without a subject.
-                yield _event(
-                    "subject",
-                    {
-                        "subject": subject,
-                        "closeness": None if closeness is None else round(closeness, 3),
-                        "warn": closeness is not None
-                        and closeness < config.SUBJECT_WARN_BELOW,
-                    },
-                )
-            # Named "failed" because EventSource fires its own "error" event
-            # for connection trouble, and the page must tell them apart.
-            except (RuntimeError, OSError) as error:
-                yield _event("failed", {"message": str(error)})
-            yield _event("done", {})
+                    subject, closeness = outcome.state.get("subject"), outcome.state.get("closeness")
+                    shown = [
+                        ("status", _status(outcome)),
+                        ("passages", {"passages": [_located(match)
+                                                   for match in ask_graph.shown_passages(scope, outcome)]}),
+                        *([("answer", outcome.answer.to_dict())] if outcome.answer is not None else []),
+                        ("subject", {"subject": subject,
+                                     "closeness": None if closeness is None else round(closeness, 3),
+                                     "warn": closeness is not None and closeness < config.SUBJECT_WARN_BELOW}),
+                    ]
+            for name, payload in shown:
+                yield _event(name, payload)
+            yield _event("done", _ended(outcome))
 
         return StreamingResponse(
-            events(),
+            stream(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
@@ -725,6 +588,7 @@ PAGE = """<!doctype html>
     color: var(--muted); font: .88rem/1.6 var(--serif);
   }
   .caution { color: var(--warn); font-size: .87rem; margin: 1rem 0 0; }
+  .banner { color: var(--warn); font-weight: 600; margin: .5rem 0; }
 
   details.how { margin-top: 1rem; }
   details.how > summary {
@@ -789,7 +653,7 @@ PAGE = """<!doctype html>
         <button type="submit" id="askgo">Ask</button>
       </form>
       <div class="opt">
-        <label><input type="checkbox" id="askdeep"> Try harder if nothing checks out</label>
+        <label><input type="checkbox" id="askdeep"> Give the team a larger budget (slower)</label>
         <button type="button" id="askreset" hidden
                 style="background:none;border:0;color:inherit;font:inherit;cursor:pointer;padding:0">
           Start over
@@ -822,7 +686,7 @@ PAGE = """<!doctype html>
       <button type="submit" id="reportgo">Write</button>
     </form>
     <div class="opt">
-      <label><input type="checkbox" id="ragents" checked> Retry sections that come back thin</label>
+      <label><input type="checkbox" id="ragents"> Give each section a larger budget (slower)</label>
     </div>
     <p class="note" id="reportstatus"></p>
     <div id="reportout"></div>
@@ -906,16 +770,8 @@ function renderSources(citations, turn) {
   return '<div class="sources"><h3>Sources</h3>' + rows.join("") + "</div>";
 }
 
-// Plain words for the retrieval strategies.
-const PLAIN = {
-  hybrid: "the usual search", titles: "paper titles", compare: "a comparison search",
-  agent: "letting the model pick the tool",
-};
-const SHAPE = {
-  definitional: "a question about what something is", comparison: "a comparison",
-  recency: "a question about what is new", open: "an open question",
-};
-function plain(name) { return PLAIN[name] || name; }
+// How a run ended, when it is not complete (I2): its mark, and why.
+function ending(ended) { return ended.mark + (ended.reason ? ": " + ended.reason : ""); }
 
 function howBox(lines) {
   const box = el("details", "how");
@@ -964,19 +820,20 @@ function runAsk(event) {
   block.appendChild(el("p", "asked", question));
   const resolved = el("p", "resolved");
   resolved.hidden = true;
+  // Said before the answer when the run did not end complete.
+  const banner = el("p", "banner");
+  banner.hidden = true;
   const body = el("div", "answer thinking");
   body.textContent = "Looking through the corpus…";
-  const repairing = el("p", "thinking");
-  repairing.hidden = true;
   const caution = el("p", "caution");
   caution.hidden = true;
   const sources = el("div");
-  block.append(resolved, body, repairing, caution, sources);
+  block.append(resolved, banner, body, caution, sources);
   $("thread").appendChild(block);
   block.scrollIntoView({block: "start", behavior: "smooth"});
 
   const how = [];
-  let draft = "";
+  let answered = false;
   const history = thread.length && !exact
     ? "&history=" + encodeURIComponent(JSON.stringify(thread))
     : "";
@@ -1013,26 +870,20 @@ function runAsk(event) {
     }
   });
   asking.addEventListener("working", (e) => {
-    const step = JSON.parse(e.data);
+    // What the team is doing, step by step, until the run ends.
     body.className = "answer thinking";
-    body.textContent = "Trying " + plain(step.strategy) + "…";
+    body.textContent = JSON.parse(e.data).step + "…";
   });
-  asking.addEventListener("delta", (e) => {
-    draft += JSON.parse(e.data).text;
-    body.className = "answer cursor";
-    body.textContent =
-      draft.split(/\\n\\s*CITE\\s*\\[/)[0].replace(/^[\\s\\S]*?ANSWER:\\s*/, "");
-    block.scrollIntoView({block: "end"});
-  });
-  asking.addEventListener("repairing", () => {
-    // The draft stays on screen until the checked answer replaces it.
-    repairing.hidden = false;
-    repairing.textContent = "The quote check flagged this draft, so it has gone back to the model…";
-    how.push("The quote check flagged the first draft, so it went back to the model once.");
+  asking.addEventListener("status", (e) => {
+    const ended = JSON.parse(e.data);
+    if (ended.mark) {
+      banner.hidden = false;
+      banner.textContent = ending(ended);
+    }
   });
   asking.addEventListener("answer", (e) => {
     const answer = JSON.parse(e.data);
-    repairing.hidden = true;
+    answered = true;
     body.className = "answer";
     body.innerHTML = renderAnswer(answer.text, turn);
     thread.push({question: question, answer: answer.text});
@@ -1045,11 +896,6 @@ function runAsk(event) {
     }
     quotationNotes(answer.quotation_problems || []).forEach((note) => how.push(note));
   });
-  asking.addEventListener("ladder", (e) => {
-    const climb = JSON.parse(e.data);
-    how.push("Read as " + (SHAPE[climb.shape] || climb.shape) + ".");
-    how.push("Tried " + climb.attempts.map((a) => plain(a.strategy)).join(", then ") + ".");
-  });
   asking.addEventListener("subject", (e) => {
     const check = JSON.parse(e.data);
     if (check.subject) how.push("Those passages are about: " + check.subject + ".");
@@ -1060,11 +906,16 @@ function runAsk(event) {
     }
   });
   asking.addEventListener("failed", (e) => {
-    repairing.hidden = true;
     body.className = "answer";
     body.textContent = "That did not work: " + JSON.parse(e.data).message;
   });
-  asking.addEventListener("done", () => {
+  asking.addEventListener("done", (e) => {
+    const ended = JSON.parse(e.data);
+    if (!answered && body.className === "answer thinking") {
+      body.className = "answer";
+      body.textContent = "No answer was written.";
+    }
+    if (ended.team) how.push("Worked on by " + ended.team + "; " + ended.cost + ".");
     if (how.length) block.appendChild(howBox(how));
     asking.close();
     asking = null;
@@ -1076,8 +927,7 @@ function runAsk(event) {
     asking.close();
     asking = null;
     $("askgo").disabled = false;
-    repairing.hidden = true;
-    if (!draft) {
+    if (!answered) {
       body.className = "answer";
       body.textContent = "The connection dropped while answering.";
     }
@@ -1141,6 +991,7 @@ function quotationNotes(problems) {
 function renderSectionCard(payload) {
   const card = el("section", "section");
   card.appendChild(el("h3", null, payload.heading));
+  if (payload.mark) card.appendChild(el("p", "banner", ending(payload)));
   const text = el("div", "answer");
   text.innerHTML = renderAnswer(payload.text, "r" + (++turns));
   card.appendChild(text);
@@ -1149,11 +1000,11 @@ function renderSectionCard(payload) {
     sources.innerHTML = renderSources(payload.citations, "r" + turns);
     card.appendChild(sources);
   }
-  const how = ["Read as " + (SHAPE[payload.shape] || payload.shape) + "."];
-  how.push("Tried " + payload.attempts.map((a) => plain(a.strategy)).join(", then ") + ".");
+  const how = [];
+  if (payload.round > 1) how.push("Written again: round " + payload.round + " is the one shown.");
   if (payload.rejected) how.push(payload.rejected + " quote(s) were dropped as unverifiable.");
   how.push(...quotationNotes(payload.quotation_problems || []));
-  card.appendChild(howBox(how));
+  if (how.length) card.appendChild(howBox(how));
   return card;
 }
 
@@ -1175,15 +1026,21 @@ function runReport(event) {
     const at = JSON.parse(e.data);
     $("reportstatus").textContent = "Section " + at.done + " of " + at.total + ": " + at.heading;
   });
+  reviewing.addEventListener("sent_back", (e) => {
+    $("reportstatus").textContent =
+      "Going back to section " + JSON.parse(e.data).sections.join(", ") + "…";
+  });
+  reviewing.addEventListener("status", (e) => {
+    const ended = JSON.parse(e.data);
+    if (ended.mark) $("reportout").appendChild(el("p", "banner", ending(ended)));
+  });
   reviewing.addEventListener("section", (e) => {
     $("reportout").appendChild(renderSectionCard(JSON.parse(e.data)));
   });
   reviewing.addEventListener("report", (e) => {
     const done = JSON.parse(e.data);
-    const outcomes = done.outcomes || [];
-    const accepted = outcomes.filter((o) => o.indexOf("accepted") === 0).length;
     $("reportstatus").textContent =
-      "Done. " + accepted + " of " + outcomes.length + " sections stood up to checking.";
+      "Done. " + done.complete + " of " + done.sections + " sections complete.";
     const box = el("details", "how");
     box.appendChild(el("summary", null, "The whole review as markdown"));
     const pre = el("pre", "md", done.markdown);
