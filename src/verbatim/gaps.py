@@ -289,29 +289,6 @@ def judged(gap: Gap, effort: Effort, answer: Answer | None) -> Finding:
     )
 
 
-def find_gaps(
-    corpus: CorpusStore,
-    embedder: Embedder,
-    completion: Completion,
-    complete: Callable[[str, str], str],
-    topic: str,
-    *,
-    limit: int = 5,
-    hidden: Sequence[str] = (),
-    **options: object,
-) -> tuple[list[Finding], list[str]]:
-    """Propose gaps, then try to destroy each one."""
-    gaps, rejected = propose_gaps(
-        corpus, embedder, complete, topic, limit=limit
-    )
-    findings = [
-        falsify(corpus, embedder, completion, complete, gap, hidden=hidden,
-                **options)  # type: ignore[arg-type]
-        for gap in gaps
-    ]
-    return findings, rejected
-
-
 def render(findings: Sequence[Finding], rejected: Sequence[str]) -> str:
     """What survived, what did not, and what was never checkable."""
     stood = [f for f in findings if f.verdict == STANDS]

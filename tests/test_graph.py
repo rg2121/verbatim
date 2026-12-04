@@ -251,7 +251,7 @@ def test_use_graph_leaves_every_other_question_untouched(tmp_path: Path) -> None
 
 
 def test_the_tool_every_other_front_end_calls_uses_the_graph_gate(tmp_path: Path) -> None:
-    """MCP clients, `ask --tools` and the orchestrator's agent rung go here."""
+    """MCP clients go here, and v2's agents through its scoped twin (agents/toolbox.py)."""
     with graph_corpus(tmp_path) as corpus:
         embed_pending(corpus, TermEmbedder())
 

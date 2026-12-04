@@ -347,7 +347,7 @@ def retrieval_modes(
             corpus, embedder, q, limit=limit, max_per_paper=max_per_paper,
             use_compare=True,
         ),
-        # Both shape-gated legs, as the orchestrator's router runs them.
+        # Both shape-gated legs at once.
         "hybrid+routed": lambda q: hybrid_search(
             corpus, embedder, q, limit=limit, max_per_paper=max_per_paper,
             use_graph=True, use_compare=True,

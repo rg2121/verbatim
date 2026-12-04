@@ -142,6 +142,6 @@ def render_markdown(
         for reference in render_bibliography(citations).splitlines():
             lines += ["", reference]
     if ledger is not None:
-        # The orchestrator's trace: strategies tried, what verified, what was retried.
+        # How the review was made (agents.report_graph.ReportTrace): each section's rounds.
         lines += ["", ledger.render_markdown()]
     return "\n".join(lines)

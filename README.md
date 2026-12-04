@@ -28,8 +28,8 @@ against its source, and writes literature reviews the same way.
   exists - maths stays LaTeX, tables stay tables - and from the PDF otherwise.
 - **Answers that say what they rest on.** Every answer reports how many
   passages and papers it used and what those passages are about.
-- **Several ways to answer.** `ask`, `ask --deep` to retry with a different
-  retrieval, `report` for a sectioned review, `team` and `gaps`.
+- **Several ways to answer.** `ask`, `ask --deep` to give the team a larger
+  budget, `report` for a sectioned review, `team` and `gaps`.
 - **Three front ends.** A CLI, a web page with streaming answers and follow-up
   questions, and an MCP server for other assistants.
 - **Local-first and licence-aware.** Models run through Ollama and retrieval
@@ -164,10 +164,14 @@ run another process is running is neither resumed nor deleted.
 found, and returns or repairs the answer as `ask` does. A team run is resumed,
 listed and deleted with `ask`'s flags.
 
-**`report`** plans three to five section questions and answers each through the
-same verified path. `--agents` retries a section that fails verification with a
-different strategy and appends a ledger of what was tried; `--max-tokens`,
-`--max-seconds` and `--max-attempts` bound a run.
+**`report`** plans up to `--sections` section questions (default 4) and answers
+each as a plain `ask` of its heading, one at a time or `--workers` at once. A
+section that ends incomplete goes back once on a larger budget; `--agents` writes
+every section on that budget, and `--critic` sends back one whose passages leave
+a subject of its heading uncovered. The review ends with how it was made: each
+section's rounds and which one is shown. `--max-tokens`, `--max-seconds` and
+`--max-attempts` bound a run, and a stopped report goes on with `--resume`
+(`--stopped`, `--discard`), as `ask` does.
 
 **`serve`** gives a search box, a conversation that resolves follow-up
 questions, and a review panel that shows each section as it is written. The
