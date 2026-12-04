@@ -140,6 +140,12 @@ only, and appended, every paper of every other set and key excluded, the other
 test set's and the planted gap claims' too. The abstention sets stay as drawn.
 No rule or margin changed. The manifest's SHA-256 is now
 c8ed9faa883a40a1734c00dd943a91dace8245c64141cd24293ba74a55b431e1.
+2026-12-04, before any test run, by your choice: the human sample is fixed at
+300 pairs, drawn from test-a and, if the sealed evaluation runs, from test-b:
+the most SIZING allows, set without the 40 dev pairs' labels, which were not
+scored. A size fixed before any result cannot be fitted to one, and 300 is at
+least what the rule gives for any d_P1, so P1 loses no power. No other rule,
+margin, set or size changed.
 """
 
 from __future__ import annotations
