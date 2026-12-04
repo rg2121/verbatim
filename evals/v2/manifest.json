@@ -23,12 +23,12 @@
     "test-a": {
       "path": "test-a.jsonl",
       "kind": "questions",
-      "sha256": "6b7915acadd12644b0347e0da0d268cf636f07f9dbe00535ba056d5ff6bf6a0c"
+      "sha256": "1f67d03c5cb6eeee3fa6cfce36900a67c5e7d4e2603448878633d3b31a2ad3d4"
     },
     "test-b": {
       "path": "test-b.jsonl",
       "kind": "questions",
-      "sha256": "7e68a2fd80b5e40e79b4e341ecc01ce814607afa8852ca44993145c315a2757f"
+      "sha256": "da796e397c3cc52d76ce2b0ff84e6855d3d094b22f18e9fc1aa6150394c1fbd7"
     },
     "abstention-a": {
       "path": "abstention-a.jsonl",

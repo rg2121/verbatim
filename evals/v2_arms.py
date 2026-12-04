@@ -131,6 +131,15 @@ AMENDMENTS
 2026-11-12, before any test run, after a review: the wrong-merge figure now
 counts the sealed second evaluation (at most 2.5% for one evaluation, about 4.9%
 over both). No rule, margin, set or size changed.
+2026-12-04, before any test run, by SIZING: on dev pilot 5, the design as
+frozen, the arms disagree on P2 for 12 of the 60 questions (P3: 1), so d_hi is
+0.301 and test-a and test-b grow from 1,040 to 1,567 cases each. The 527 more
+in each were written as test-a's authored rows were, by `verbatim author-cases`
+on gemma4:e4b-mlx (the digest the manifest records) from titles and abstracts
+only, and appended, every paper of every other set and key excluded, the other
+test set's and the planted gap claims' too. The abstention sets stay as drawn.
+No rule or margin changed. The manifest's SHA-256 is now
+c8ed9faa883a40a1734c00dd943a91dace8245c64141cd24293ba74a55b431e1.
 """
 
 from __future__ import annotations
@@ -203,7 +212,7 @@ ARMS = ("v1", "v2")
 # The pins the header gives, held to it by a test: v1's commit, the frozen
 # manifest's hash, and the model every gate runs on.
 PINNED = "415a9c29b8ff1d325e0adb2a366b41abf5bfad34"
-MANIFEST_SHA256 = "19fbb04706af797af9b22053714c8995500f04b20ce19a6a13c242e681b2fe2c"
+MANIFEST_SHA256 = "c8ed9faa883a40a1734c00dd943a91dace8245c64141cd24293ba74a55b431e1"
 EVAL_MODEL = "gemma4:e4b-mlx"
 ROOT = Path(__file__).resolve().parent.parent
 V1_CHECKOUT = ROOT.parent / "verbatim-v1"
