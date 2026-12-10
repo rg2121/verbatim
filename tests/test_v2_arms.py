@@ -30,7 +30,7 @@ import score_arms  # noqa: E402
 import v2_arms  # noqa: E402
 
 from test_ask_graph import FIRST, GOOD, QUESTION, SECOND, Embedder, Model, cite  # noqa: E402
-from test_cli_ask import DECLINED, ask, chunk_of, corpus  # noqa: E402, F401
+from test_cli_ask import DECLINED, UNREADABLE, ask, chunk_of, corpus  # noqa: E402, F401
 from verbatim import config  # noqa: E402
 from verbatim.agents import ask_graph, runner  # noqa: E402
 from verbatim.agents.runtime import checkpoints, threads  # noqa: E402
@@ -111,23 +111,24 @@ def answer(worker, model: Model, set_name: str = "dev", order: int = 1) -> dict:
 def test_the_record_keeps_each_lead_reply_refused_and_why(corpus: Path, worker) -> None:
     # The third pilot: 5 runs ended at the Lead's first turn, both its replies refused and
     # neither kept; 10 reruns of those questions were all accepted. (Code now takes a plain
-    # ask's first turn, so here the Lead is asked after a draft that declines.)
-    record = answer(worker, Named("Machine translation results", DECLINED, "The writer should go first.",
-                                  "FINAL: 1"))
-    # It returns the attempt that declined, which cites nothing: v1's decline.
-    assert record["status"] == "abstained" and record["decisions"] == ["FINAL: 1"]
+    # ask's first turn and returns a decline, so here the Lead is asked after an answer that
+    # could not be read.)
+    record = answer(worker, Named("Machine translation results", *UNREADABLE, "The writer should go first.",
+                                  "ABSTAIN: not here"))
+    assert record["status"] == "abstained" and record["decisions"] == ["ABSTAIN"]
     [refused] = record["refused"]
     assert (refused["decision"], refused["reply"]) == (0, "The writer should go first.")
     assert "exactly one decision line" in refused["why"]  # the parser's reason
 
 
 def test_a_reply_the_contract_refuses_is_kept_with_the_contracts_reason(corpus: Path, worker) -> None:
-    record = answer(worker, Named("Machine translation results", DECLINED, "FINAL: 2", "FINAL: 1"))
-    assert record["refused"] == [{"decision": 0, "reply": "FINAL: 2", "why": "there is no attempt 2"}]
+    record = answer(worker, Named("Machine translation results", *UNREADABLE, "FINAL: 2", "ABSTAIN: not here"))
+    assert record["refused"] == [{"decision": 0, "reply": "FINAL: 2",
+                                  "why": "nothing has been written yet, so there is no attempt to return"}]
 
 
 def test_a_run_whose_lead_replies_were_both_refused_keeps_both(corpus: Path, worker) -> None:
-    record = answer(worker, Named("Machine translation results", DECLINED, "Hello.", "FINAL: 2"))
+    record = answer(worker, Named("Machine translation results", *UNREADABLE, "Hello.", "FINAL: 2"))
     assert record["status"] == "incomplete_protocol_failure" and record["decisions"] == ["unusable"]
     assert [(r["decision"], r["reply"]) for r in record["refused"]] == [(0, "Hello."), (0, "FINAL: 2")]
 
@@ -184,7 +185,7 @@ def test_the_record_holds_what_the_scorer_reads_and_what_v2_reports(corpus: Path
 
 
 def test_each_attempt_at_a_case_is_a_run_of_its_own(corpus: Path, worker) -> None:
-    model = Named(*("Machine translation results", DECLINED, "ABSTAIN: not here") * 2)  # the worker keeps one client
+    model = Named(*("Machine translation results", DECLINED) * 2)  # the worker keeps one client
     first, again = answer(worker, model), answer(worker, model)
     assert first["thread"] != again["thread"] and first["case"] == again["case"]
     assert first["status"] == again["status"] == "abstained"
@@ -192,19 +193,20 @@ def test_each_attempt_at_a_case_is_a_run_of_its_own(corpus: Path, worker) -> Non
 
 @pytest.mark.parametrize(("replies", "budget", "decisions", "inspect", "status"), [
     # An INSPECT with an attempt on the board, followed by returning it. (Code writes a plain
-    # ask's first draft and returns a clean one, so the attempt here declines: returned, the
-    # run abstains.)
-    (("DECLINE", "INSPECT: {first}", "FINAL: 1"), None,
-     ["INSPECT: 1", "FINAL: 1"], {"all": 1, "used": 1, "not_accept_after": 0}, "abstained"),
-    # Followed by another attempt: looking changed course.
-    (("DECLINE", "INSPECT: {first}", "NEXT: writer", "DRAFT"), None,
-     ["INSPECT: 1", "NEXT: writer"], {"all": 1, "used": 1, "not_accept_after": 1}, "complete"),
+    # ask's first draft, returns a clean one or a decline, and sends a flagged one back, so the
+    # Lead sees an attempt only when no repair can follow: here a flagged draft, one attempt allowed.)
+    (("FLAGGED", "INSPECT: {first}", "FINAL: 1"), Budget(max_calls=12, max_attempts=1),
+     ["INSPECT: 1", "FINAL: 1"], {"all": 1, "used": 1, "not_accept_after": 0}, "complete"),
+    # Followed by something else: looking changed course.
+    (("FLAGGED", "INSPECT: {first}", "NEXT: researcher\nBRIEF: more on BLEU", "DONE: nothing more", "FINAL: 1"),
+     Budget(max_calls=12, max_attempts=1),
+     ["INSPECT: 1", "NEXT: researcher", "FINAL: 1"], {"all": 1, "used": 1, "not_accept_after": 1}, "complete"),
     # Before the first attempt (the writer's answer could not be read) nothing can be
     # returned, so it cannot show either way.
     (("UNREADABLE", "UNREADABLE", "INSPECT: {first}", "NEXT: writer\nPASSAGES: {first}", "DRAFT"), None,
      ["INSPECT: 1", "NEXT: writer (PASSAGES: 1)"], {"all": 1, "used": 0, "not_accept_after": 0}, "complete"),
     # The run's last decision: nothing follows it.
-    (("DECLINE", "INSPECT: {first}"), Budget(max_calls=3, max_attempts=3),
+    (("FLAGGED", "INSPECT: {first}"), Budget(max_calls=3, max_attempts=1),
      ["INSPECT: 1"], {"all": 1, "used": 0, "not_accept_after": 0}, "budget_exhausted"),
 ])
 def test_inspect_is_counted_with_whether_anything_but_accepting_followed(corpus: Path, worker, monkeypatch, replies,
@@ -212,7 +214,7 @@ def test_inspect_is_counted_with_whether_anything_but_accepting_followed(corpus:
     if budget is not None:
         monkeypatch.setattr(ask_graph, "ASK_BUDGET", budget)
     first = chunk_of(corpus, FIRST)
-    drafts = {"DRAFT": cite(f"{GOOD} [1].", (1, first, GOOD)), "DECLINE": DECLINED,
+    drafts = {"DRAFT": cite(f"{GOOD} [1].", (1, first, GOOD)), "FLAGGED": failed_draft(corpus),
               "UNREADABLE": FormatError("no", "an answer")}
     script = [drafts.get(reply) or reply.format(first=first) for reply in replies]
     record = answer(worker, Named("Machine translation results", *script))
@@ -250,7 +252,7 @@ def test_the_worker_runs_on_the_model_it_is_given_and_reads_its_digest_for_every
 
     def roles(llm=None, **options):
         given.append(llm)
-        return Named(*("Machine translation results", DECLINED, "ABSTAIN: not here") * 3)
+        return Named(*("Machine translation results", DECLINED) * 3)
 
     monkeypatch.setattr(v2_arms, "RoleCompletion", roles)
     monkeypatch.setattr(v2_arms, "FastEmbedEmbedder", lambda **options: Embedder())
@@ -268,7 +270,7 @@ def test_the_worker_runs_on_the_model_it_is_given_and_reads_its_digest_for_every
 
 def test_an_abstention_case_hides_its_answering_paper_from_the_run(corpus: Path, worker) -> None:
     first, second = chunk_of(corpus, FIRST), chunk_of(corpus, SECOND)
-    model = Named("Dropout settings", DECLINED, "ABSTAIN: the passages are about dropout")
+    model = Named("Dropout settings", *UNREADABLE, "ABSTAIN: the passages are about dropout")
     record = answer(worker, model, "abst")
     assert record["status"] == "abstained" and record["answer"] is None
     assert (record["decisions"], record["reason"]) == (["ABSTAIN"], "the passages are about dropout")
@@ -278,7 +280,7 @@ def test_an_abstention_case_hides_its_answering_paper_from_the_run(corpus: Path,
 
 
 def test_replies_the_lead_could_not_use_are_recorded_as_such(worker) -> None:
-    record = answer(worker, Named("Machine translation results", DECLINED, "I am thinking.", "Still thinking."))
+    record = answer(worker, Named("Machine translation results", *UNREADABLE, "I am thinking.", "Still thinking."))
     assert record["status"] == "incomplete_protocol_failure" and record["decisions"] == ["unusable"]
 
 

@@ -1263,15 +1263,22 @@ def test_code_sends_a_plain_ask_to_the_writer_before_the_lead_is_asked(store) ->
     assert outcome.status == COMPLETE and outcome.returned == 1
     assert [kind for kind, _, _ in model.calls] == ["judge", "complete"]  # v1's two calls
     assert not any(step.kind == "decision" for step in outcome.ledger)
-    # An attempt that falls short goes to the Lead, with every step on offer.
+    # The M8 abstention gate: a decline is returned as v1 returns it, without asking the Lead,
+    # which had turned 30 of 134 into answers to questions the corpus cannot answer.
     declined = {"answer": "Not said.", "citations": []}
-    model = Model("Machine translation results", declined, "NEXT: researcher\nBRIEF: more on BLEU",
-                  "DONE: nothing more", "FINAL: 1")
-    outcome = ask(store, model, plain=True)
+    model = Model("Machine translation results", declined)
+    outcome = ask(store, model, plain=True, v1_moves=True)
     assert outcome.status == ABSTAINED and outcome.returned == 1  # it returns attempt 1, which cites nothing
-    assert "STEPS YOU CAN QUEUE: researcher, skeptic, writer, verifier\n" in model.calls[2][2]
+    assert outcome.reason == "the answer cites no passage"
+    assert [kind for kind, _, _ in model.calls] == ["judge", "complete"]  # v1's two calls
+    assert not any(step.kind == "decision" for step in outcome.ledger)
+    # With --plan, --tools or --deep the Lead still decides what follows a decline.
+    model = Model("Machine translation results", "NEXT: writer", declined,
+                  "NEXT: researcher\nBRIEF: more on BLEU", "DONE: nothing more", "FINAL: 1")
+    outcome = ask(store, model)
+    assert outcome.status == ABSTAINED and outcome.returned == 1
     assert [s.name for s in outcome.ledger if s.kind == "model"] == [
-        "describer", "writer", "lead", "researcher", "lead"]
+        "describer", "lead", "writer", "lead", "researcher", "lead"]
 
 
 def test_with_nothing_to_write_from_a_run_that_writes_first_may_research_first(store) -> None:

@@ -232,6 +232,17 @@ def code_returns(drafts: Sequence[Draft]) -> int | None:
                              if draft.number in legal and draft.tally.verified and not draft.findings})
 
 
+def code_declines(drafts: Sequence[Draft]) -> int | None:
+    """What a plain ask returns when its Writer declines, as v1's ask does: the first
+    attempt that cites nothing (reflection.abstains) and may be returned. The run
+    then ends abstained (ask_graph.finalize). On abstention-a, sending such a decline
+    to the Lead turned 30 of the 134 runs that reached it into answers to questions
+    the corpus cannot answer."""
+    legal = set(legal_returns([draft.attempt for draft in drafts]))
+    return next((draft.number for draft in drafts
+                 if draft.number in legal and reflection.abstains(draft.answer)), None)
+
+
 def kept_after_repair(attempts: Sequence[Attempt], kept: int) -> int | None:
     """What such a run returns after its one repair: the attempt v1 keeps of the
     draft, as written, and its repair (`kept`, attempts.v1_keeps) when it may be

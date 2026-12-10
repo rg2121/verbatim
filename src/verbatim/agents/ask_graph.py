@@ -10,8 +10,8 @@
   draft in which v1's check finds nothing to repair without asking, sends a
   flagged fresh draft back once, and after that repair returns what v1 keeps of
   the draft, as written, and its repair. Code sends a plain ask to the writer
-  before the Lead is asked (Deps.plain), and a team run once its research has run
-  (Deps.research_once).
+  before the Lead is asked (Deps.plain), and returns its decline as v1 does, and
+  sends a team run to the writer once its research has run (Deps.research_once).
 - researcher, skeptic (agents): search for what the Lead's BRIEF or CLAIM asks,
   adding what they find to the board.
 - writer (agent): drafts with v1's prompt, or repairs. By default it is given the
@@ -68,6 +68,7 @@ from verbatim.agents.contract import (
     RESEARCH_CALLS,
     RESEARCH_MIN,
     RESEARCH_STEPS,
+    code_declines,
     code_returns,
     first_by_rank,
     kept_after_repair,
@@ -157,7 +158,8 @@ class Deps:
     needs: int | None = None  # passages a part wants, for each research brief (team --needs)
     # A plain ask (not --plan, --tools or --deep), after the M3b trial and the fourth dev
     # pilot: code sends it to the writer before the Lead is asked, as v1's ask writes from
-    # its opening search (contract.writes_next).
+    # its opening search (contract.writes_next). After the M8 abstention gate, a decline
+    # it writes is returned, as v1's is, without asking the Lead (contract.code_declines).
     plain: bool = False
     # v1's fixed moves, in a plain ask and a team run, after the M3c and M4a pilots and
     # the second dev pilot: code returns a draft in which v1's check finds nothing to
@@ -321,11 +323,14 @@ def board_shown(board: Sequence[Evidence], default: Sequence[str], cited: Collec
 
 
 def _settled(deps: Deps, drafts: Sequence[Draft]) -> tuple[int, str] | None:
-    """What code returns without asking the Lead, and why, in a run that takes
-    v1's moves (Deps.v1_moves): a draft in which v1's check finds nothing to
-    repair. None while the next step is another's."""
+    """What code returns without asking the Lead, and why: in a run that takes
+    v1's moves (Deps.v1_moves), a draft in which v1's check finds nothing to
+    repair; in a plain ask, the Writer's decline. None while the next step is
+    another's."""
     if deps.v1_moves and (number := code_returns(drafts)) is not None:
         return number, f"attempt {number} may be returned, and the check found nothing in it that v1 would repair"
+    if deps.plain and (number := code_declines(drafts)) is not None:
+        return number, f"attempt {number} declines, and a plain ask returns its decline as v1's does"
     return None
 
 

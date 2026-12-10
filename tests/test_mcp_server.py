@@ -574,7 +574,7 @@ async def test_ask_starts_a_job_at_once_and_get_job_returns_the_checked_answer(s
 @pytest.mark.anyio
 async def test_a_job_that_ends_short_of_complete_says_so_with_its_mark_and_reason(state: Path) -> None:
     # A draft that cites nothing, returned: v1's decline, so the run abstained, the answer still shown.
-    model = Model("magnetic flux through a ring", DECLINED, "FINAL: 1")
+    model = Model("magnetic flux through a ring", DECLINED)
 
     async with Client(job_server(state, model)) as client:
         done = await _collected(client, await client.call_tool("ask", {"question": QUESTION}))
@@ -584,7 +584,7 @@ async def test_a_job_that_ends_short_of_complete_says_so_with_its_mark_and_reaso
     assert (result["status"], result["mark"], result["reason"]) == (
         "abstained", "declined: the corpus does not answer this", "the answer cites no passage")
     assert result["answer"] == "The passages do not say." and result["declined"] is True
-    assert result["team"] == "describer, writer, lead"
+    assert result["team"] == "describer, writer"  # code returns it, as v1 does
 
 
 @pytest.mark.anyio

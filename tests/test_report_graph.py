@@ -18,7 +18,7 @@ import pytest
 
 from helpers import chunked_corpus
 from test_ask_graph import Embedder, Model, chunk_of, cite
-from test_cli_ask import DECLINED
+from test_cli_ask import DECLINED, UNREADABLE
 from verbatim.agents.contract import ABSTAINED, BUDGET_EXHAUSTED, COMPLETE, ERROR, PROTOCOL_FAILURE
 from verbatim.agents import runner
 from verbatim.agents.ask_graph import ASK_BUDGET, DEEP_BUDGET
@@ -147,10 +147,11 @@ def test_a_section_past_its_share_of_the_budget_marks_the_report_incomplete(stor
 
 
 def test_a_section_the_corpus_does_not_answer_leaves_the_report_complete(store) -> None:
-    sections = [clean(store)[0], Model("Regularisation", DECLINED, "ABSTAIN: no passage gives the dropout rate")]
+    sections = [clean(store)[0], Model("Regularisation", DECLINED)]  # a plain ask returns v1's decline
     outcome = report(store, Model(PLAN), sections)
     assert [item.status for item in outcome.sections] == [COMPLETE, ABSTAINED]
-    assert (outcome.status, outcome.reason) == (COMPLETE, "") and outcome.sections[1].answer is None
+    assert (outcome.status, outcome.reason) == (COMPLETE, "")
+    assert outcome.sections[1].answer.text == "The passages do not say."
     # An abstention is a terminal answer, not an incomplete one: it is not sent back.
     assert [(item.index, item.round) for item in outcome.state["sections"]] == [(0, 0), (1, 0)]
 
@@ -336,10 +337,11 @@ def test_with_one_worker_each_section_is_saved_when_written_so_a_kill_loses_only
 
 
 def unreadable(store) -> Model:
-    """A section whose writer declines and whose Lead cannot reply in the format,
-    twice, so it ends incomplete (protocol); then, sent back, it is written."""
+    """A section whose writer's answer cannot be read and whose Lead cannot reply in
+    the format, twice each, so it ends incomplete (protocol); then, sent back, it is
+    written."""
     (other, dropout) = drafts(store)[1]
-    return Model(other, DECLINED, "Hello.", "Hello.", other, dropout)
+    return Model(other, *UNREADABLE, "Hello.", "Hello.", other, dropout)
 
 
 def test_a_section_that_ends_incomplete_goes_back_once_and_its_better_round_is_shown(store) -> None:
@@ -349,23 +351,24 @@ def test_a_section_that_ends_incomplete_goes_back_once_and_its_better_round_is_s
     assert [(item.index, item.round, item.status) for item in outcome.state["sections"]] == [
         (0, 0, COMPLETE), (1, 0, PROTOCOL_FAILURE), (1, 1, COMPLETE)]
     # Sent back as a fresh plain ask: the subject check and the writer again.
-    assert [kind for kind, _, _ in second.calls] == ["judge", "complete", "text", "text", "judge", "complete"]
-    # Round 1's attempt dominates round 0's decline, so it is shown, and the report is complete.
+    assert [kind for kind, _, _ in second.calls] == [
+        "judge", "complete", "revise", "text", "text", "judge", "complete"]
+    # Round 1 has the only attempt, so it is shown, and the report is complete.
     assert [(item.round, item.status) for item in outcome.sections] == [(0, COMPLETE), (1, COMPLETE)]
     assert (outcome.status, outcome.reason) == (COMPLETE, "")
     assert outcome.sections[1].answer.text == f"{DROPOUT} [1]."
     # Every call counted once, each round's steps keyed where that round ran.
     second_steps = [step.key[:3] for step in outcome.ledger if step.key[1:3] == ("section_team", 1)]
-    assert len(set(second_steps)) == 2 and spent(outcome.ledger).calls == 1 + 2 + 6
+    assert len(set(second_steps)) == 2 and spent(outcome.ledger).calls == 1 + 2 + 7
 
 
 def test_a_section_goes_back_only_once(store) -> None:
     (subject, written), (other, _) = drafts(store)
-    twice = Model(other, DECLINED, "Hello.", "Hello.", other, DECLINED, "Hello.", "Hello.")
+    twice = Model(other, *UNREADABLE, "Hello.", "Hello.", other, *UNREADABLE, "Hello.", "Hello.")
     outcome = report(store, Model(PLAN), [Model(subject, written), twice])
     assert [(item.index, item.round) for item in outcome.state["sections"]] == [(0, 0), (1, 0), (1, 1)]
-    # Neither round's decline is better: the earliest is shown, and the report is incomplete.
-    assert outcome.sections[1].round == 0 and outcome.status == PROTOCOL_FAILURE
+    # Neither round returned an attempt: the latest is shown (shown_round), and the report is incomplete.
+    assert outcome.sections[1].round == 1 and outcome.status == PROTOCOL_FAILURE
     assert outcome.reason.startswith(f'section 2, "{REGULARISE}", ended incomplete_protocol_failure: ')
 
 
@@ -384,7 +387,7 @@ class Late(Model):
 def test_with_no_time_left_a_section_is_not_sent_back(store) -> None:
     now = [0.0]
     (subject, written), (other, _) = drafts(store)
-    outcome = report(store, Model(PLAN), [Model(subject, written), Late(now, other, DECLINED)],
+    outcome = report(store, Model(PLAN), [Model(subject, written), Late(now, other, *UNREADABLE)],
                      deadline=Deadline(at=100.0, clock=lambda: now[0]))
     assert [(item.index, item.round, item.status) for item in outcome.state["sections"]] == [
         (0, 0, COMPLETE), (1, 0, BUDGET_EXHAUSTED)]
@@ -506,7 +509,7 @@ def test_with_the_critic_a_section_that_cites_nothing_is_read_as_v1s_critic_read
     # passage mentions sends it back to research it, as it would send back a complete one.
     (subject, written), (other, dropout) = drafts(store)
     editor = Model(PLAN, "quantum gravity", "dropout")
-    first = Model(subject, DECLINED, "FINAL: 1", subject, "NEXT: writer", written)
+    first = Model(subject, DECLINED, subject, "NEXT: writer", written)
     outcome = asked(store, editor, [first, Model(other, dropout)], critic=True)
     assert [(item.index, item.round, item.status) for item in outcome.state["sections"]] == [
         (0, 0, ABSTAINED), (0, 1, COMPLETE), (1, 0, COMPLETE)]
@@ -551,18 +554,19 @@ def test_the_trace_says_how_each_section_was_written_as_v1s_ledger_does(store) -
     assert (f"- **{TRANSLATE}** - complete: 1 verified citation from 1 paper\n"
             "  - round 1 (shown): complete, 2 model calls\n") in trace
     assert (f"- **{REGULARISE}** - complete: 1 verified citation from 1 paper\n"
-            "  - round 1: incomplete (protocol), 4 model calls: the Lead's replies could not be used, twice\n"
+            "  - round 1: incomplete (protocol), 5 model calls: the Lead's replies could not be used, twice\n"
             "  - round 2 (shown): complete, 2 model calls") in trace
     first = chunk_of(store, FIRST)
     both = cite(f"{GOOD} [1].", (1, first, GOOD))
     shared = ReportTrace(report(store, Model(PLAN), [Model(subject, both), Model(subject, both)])).render_markdown()
     assert shared.endswith(f"\n- Passages cited by more than one section: arXiv:{FIRST} (sections 1 and 2)")
-    # Shown by its counts, not because it came last: two equal declines show the earlier.
+    # Two rounds that returned no attempt show the latest (shown_round).
     other = drafts(store)[1][0]
-    twice = Model(other, DECLINED, "Hello.", "Hello.", other, DECLINED, "Hello.", "Hello.")
+    twice = Model(other, *UNREADABLE, "Hello.", "Hello.", other, *UNREADABLE, "Hello.", "Hello.")
     trace = ReportTrace(report(store, Model(PLAN), [Model(subject, written), twice])).render_markdown()
-    assert ("  - round 1 (shown): incomplete (protocol), 4 model calls: the Lead's replies could not be used, twice\n"
-            "  - round 2: incomplete (protocol), 4 model calls: the Lead's replies could not be used, twice") in trace
+    assert ("  - round 1: incomplete (protocol), 5 model calls: the Lead's replies could not be used, twice\n"
+            "  - round 2 (shown): incomplete (protocol), 5 model calls: the Lead's replies could not be used, twice"
+            ) in trace
 
 
 # -- as v1 shows it ----------------------------------------------------------------------

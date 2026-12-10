@@ -20,6 +20,7 @@ from verbatim import config
 from verbatim.agents import ask_graph, runner
 from verbatim.agents.contract import LEAD_STEPS
 from verbatim.agents.runtime import checkpoints
+from verbatim.answers import FormatError
 from verbatim.cli import run as cli
 from verbatim.corpus import CorpusStore
 from verbatim.retrieval import default_search_options
@@ -81,13 +82,15 @@ def test_ask_answers_through_the_team(corpus: Path, monkeypatch, capsys) -> None
                                    "papers": 2, "citations": 1, "rejected": 0, "declined": False}
 
 
-DECLINED = {"answer": "The passages do not say.", "citations": []}  # a first draft that sends a plain ask to the Lead
+DECLINED = {"answer": "The passages do not say.", "citations": []}  # a plain ask returns it, as v1 does
+# A first answer that could not be read, twice: what sends a plain ask to the Lead.
+UNREADABLE = (FormatError("no", "an answer"),) * 2
 
 
 @pytest.mark.parametrize(("replies", "first_line"), [
-    (("Machine translation results", DECLINED, "ABSTAIN: the passages discuss another subject"),
+    (("Machine translation results", *UNREADABLE, "ABSTAIN: the passages discuss another subject"),
      "[declined: the corpus does not answer this] the passages discuss another subject"),
-    (("Machine translation results", DECLINED, "I am thinking.", "Still thinking."),
+    (("Machine translation results", *UNREADABLE, "I am thinking.", "Still thinking."),
      "[incomplete (protocol)] the Lead's replies could not be used, twice"),
 ])
 def test_a_result_that_is_not_complete_is_marked(corpus: Path, monkeypatch, capsys, replies, first_line) -> None:
@@ -97,7 +100,7 @@ def test_a_result_that_is_not_complete_is_marked(corpus: Path, monkeypatch, caps
 
 def test_a_returned_answer_that_cites_nothing_is_marked_declined_and_still_shown(corpus: Path, monkeypatch,
                                                                                   capsys) -> None:
-    ask(monkeypatch, corpus, Model("Machine translation results", DECLINED, "FINAL: 1"), QUESTION)
+    ask(monkeypatch, corpus, Model("Machine translation results", DECLINED), QUESTION)
     assert capsys.readouterr().out.splitlines()[:2] == [
         "[declined: the corpus does not answer this] the answer cites no passage", "The passages do not say."]
     [recorded] = runs(corpus)
@@ -296,7 +299,7 @@ def test_ask_prints_what_the_answer_rests_on_and_what_it_rejected(corpus: Path, 
 def test_what_an_answer_rests_on_is_the_returned_attempts_passages(corpus: Path, monkeypatch, capsys) -> None:
     second = chunk_of(corpus, SECOND)
     sentence = "Dropout of 0.1 was applied to the output of each sub-layer of the model"
-    model = Model("Machine translation results", DECLINED, f"NEXT: writer\nPASSAGES: {second}",
+    model = Model("Machine translation results", *UNREADABLE, f"NEXT: writer\nPASSAGES: {second}",
                   cite(f"{sentence} [1].", (1, second, sentence)))
     ask(monkeypatch, corpus, model, QUESTION)
     assert "  Answered from 1 passages in 1 paper." in capsys.readouterr().out
@@ -305,7 +308,7 @@ def test_what_an_answer_rests_on_is_the_returned_attempts_passages(corpus: Path,
 
 
 def test_with_no_answer_it_says_what_was_searched_not_answered(corpus: Path, monkeypatch, capsys) -> None:
-    ask(monkeypatch, corpus, Model("Machine translation results", DECLINED, "ABSTAIN: off topic"), QUESTION)
+    ask(monkeypatch, corpus, Model("Machine translation results", *UNREADABLE, "ABSTAIN: off topic"), QUESTION)
     printed = capsys.readouterr().out
     assert "  Searched 2 passages in 2 papers." in printed and "Answered from" not in printed
     [recorded] = runs(corpus)
@@ -317,7 +320,7 @@ def test_the_embedding_model_flag_reaches_the_run(corpus: Path, monkeypatch) -> 
     named: list = []
     monkeypatch.setattr("verbatim.cli.FastEmbedEmbedder",
                         lambda model_name=None, **options: named.append(model_name) or Embedder())
-    ask(monkeypatch, corpus, Model("Machine translation results", DECLINED, "ABSTAIN: off topic"), QUESTION,
+    ask(monkeypatch, corpus, Model("Machine translation results", *UNREADABLE, "ABSTAIN: off topic"), QUESTION,
         "--model", "another/embedder")
     assert named == ["another/embedder"]
 

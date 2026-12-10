@@ -144,8 +144,9 @@ skeptic, the writer and a verifier) on a budget of 12 model calls. The writer
 answers first, from the opening search. As in v1, an answer the quote check finds
 nothing to repair in is returned at once, and one it flags goes back to the
 writer once to be repaired; the repair is returned only if v1 would keep it, and
-otherwise the answer stands as written. If the writer declines, or its answer
-cannot be read, the lead decides what follows and may have the team research.
+otherwise the answer stands as written. If the writer declines, the decline is
+returned, as in v1; if its answer cannot be read, the lead decides what follows and
+may have the team research.
 `--deep` gives it 30 calls and lets it research first. `--plan` asks it to split the question and research each part; `--tools`
 tells it the catalogue may answer better than passages (what is recent, a named
 paper); with these three the lead also decides when an answer is done and whether

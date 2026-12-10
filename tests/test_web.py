@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from helpers import chunked_corpus
 from test_ask_graph import Model
-from test_cli_ask import DECLINED
+from test_cli_ask import DECLINED, UNREADABLE
 from verbatim.agents import runner
 from verbatim.agents.ask_graph import ASK_BUDGET, DEEP_BUDGET
 from verbatim.agents.runner import Outcome
@@ -115,14 +115,16 @@ def test_ask_streams_each_step_then_how_the_run_ended_and_the_checked_answer(tmp
 def test_an_answer_short_of_complete_says_so_before_it_is_shown(tmp_path: Path) -> None:
     qubits(tmp_path)
 
-    events = asked(tmp_path, Model(SUBJECT, DECLINED, "FINAL: 1"))
+    events = asked(tmp_path, Model(SUBJECT, DECLINED))
 
     names = [name for name, _ in events]
     assert names.index("status") < names.index("answer")
     assert dict(events)["status"] == {"status": "abstained", "mark": "declined: the corpus does not answer this",
                                       "reason": "the answer cites no passage"}
     assert dict(events)["answer"]["text"] == "The passages do not say."
-    assert "The lead returned its answer" in [payload["step"] for name, payload in events if name == "working"]
+    # Code returns the decline, as v1 does: the Lead is not asked.
+    assert [payload["step"] for name, payload in events if name == "working"] == [
+        "Searched the corpus: 1 passage", "Wrote attempt 1"]
 
 
 def test_ask_shows_a_quote_the_passage_does_not_contain_as_unverified(tmp_path: Path) -> None:
@@ -229,7 +231,7 @@ def test_a_follow_up_is_resolved_before_retrieval_and_never_sent_to_the_answer(
     """History may decide what is looked up. It may not decide what is claimed."""
     with chunked_corpus(tmp_path, {"2608.11111v1": ["PPO clips its objective ratio."]}):
         pass  # written and closed; the app opens its own connection
-    model = Model("Why does PPO clip its objective?", "PPO's clipped objective", DECLINED, "FINAL: 1")
+    model = Model("Why does PPO clip its objective?", "PPO's clipped objective", DECLINED)
     history = json.dumps([{"question": "what is PPO?", "answer": "A policy method."}])
 
     body = app_on(tmp_path, model).get("/api/ask", params={"q": "why does it clip?", "history": history}).text
@@ -345,8 +347,8 @@ def test_a_review_streams_each_section_as_it_starts_then_each_as_shown(tmp_path:
 
 
 def test_a_section_sent_back_is_said_so_and_only_the_round_shown_is_shown(tmp_path: Path) -> None:
-    # The second's writer declines and its Lead cannot reply, twice: sent back, it is written.
-    unreadable = (SUBJECT, DECLINED, "Hello.", "Hello.")
+    # The second's writer and then its Lead cannot reply in the format, twice each: sent back, it is written.
+    unreadable = (SUBJECT, *UNREADABLE, "Hello.", "Hello.")
 
     events = reviewed(tmp_path, CLEAN, unreadable, CLEAN)
 
@@ -426,7 +428,7 @@ def test_a_follow_up_is_answered_as_the_question_it_was_resolved_to(
     """The writer answers the resolved question, as retrieval searched for it."""
     with chunked_corpus(tmp_path, {"2608.11111v1": ["PPO clips its objective ratio."]}):
         pass
-    model = Model("Why does PPO clip its objective?", "PPO's clipped objective", DECLINED, "FINAL: 1")
+    model = Model("Why does PPO clip its objective?", "PPO's clipped objective", DECLINED)
     history = json.dumps([{"question": "what is PPO?", "answer": "A policy method."}])
 
     app_on(tmp_path, model).get("/api/ask", params={"q": "why does it clip?", "history": history})
